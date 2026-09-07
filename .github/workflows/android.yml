@@ -71,8 +71,14 @@ jobs:
           } > android/key.properties
 
       - name: Сборка APK
+        env:
+          MOST_SERVICE_ORIGIN: ${{ secrets.MOST_SERVICE_ORIGIN }}
         run: |
-          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --release --split-per-abi
+          if [[ ! "$MOST_SERVICE_ORIGIN" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
+            echo "::error::Set MOST_SERVICE_ORIGIN to an HTTPS origin without a trailing slash."
+            exit 1
+          fi
+          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --release --split-per-abi
 
       - uses: actions/upload-artifact@v4
         with:

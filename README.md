@@ -33,6 +33,10 @@
 
 ## Сборка
 
+Для сборки с вводом кода задайте переменную окружения `MOST_SERVICE_ORIGIN` с HTTPS-адресом службы без завершающего слэша. Это адрес для подписок, проверки версии и политики конфиденциальности. В GitHub Actions используется одноимённый секрет репозитория. Адрес можно извлечь из собранного приложения. Не добавляйте в него ключи или коды пользователей.
+
+Для локальной сборки укажите в `MOST_REPOSITORY` имя публичного форка в формате `owner/repo`. В Actions оно берётся из `GITHUB_REPOSITORY`. Передавайте оба параметра и при сборке Windows.
+
 Требуется Flutter **3.38.5**, JDK 17, Android SDK 36 (+ NDK 28.2.13676358).
 На Windows нужен включённый режим разработчика — Flutter создаёт симлинки.
 
@@ -42,7 +46,7 @@ dart run build_runner build --delete-conflicting-outputs
 dart run slang
 mkdir -p android/app/libs
 curl -L https://github.com/hiddify/hiddify-core/releases/download/v4.1.0/hiddify-lib-android.tar.gz | tar xz -C android/app/libs
-flutter build apk --release --dart-define="MOST_REPOSITORY=$MOST_REPOSITORY"
+flutter build apk --release --dart-define="MOST_REPOSITORY=$MOST_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN"
 ```
 
 ## Сервер подписки
