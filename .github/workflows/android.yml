@@ -32,7 +32,12 @@ jobs:
           distribution: zulu
           java-version: "17"
 
+      # На раннере Android SDK уже стоит. Доустанавливать ничего не просим:
+      # по умолчанию действие тянет устаревший компонент `tools`, которого больше
+      # нет в свежих командных утилитах, и сборка падает на sdkmanager (28.09.2026).
       - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
 
       - name: Кэш Gradle
         uses: actions/cache@v4
@@ -78,7 +83,7 @@ jobs:
             echo "::error::Set MOST_SERVICE_ORIGIN to an HTTPS origin without a trailing slash."
             exit 1
           fi
-          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --release --split-per-abi
+          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --release --split-per-abi --target lib/main_prod.dart
 
       - uses: actions/upload-artifact@v4
         with:
