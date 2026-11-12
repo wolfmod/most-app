@@ -34,6 +34,18 @@ class MostDiagnostics {
   int _port = 0;
   bool _checking = false;
   bool _connected = false;
+  String? _lastCoreState;
+
+  void stateChanged(String state, int port) {
+    if (_lastCoreState == state && (state != 'started' || port == _port)) return;
+    _lastCoreState = state;
+    unawaited(journal.record(DiagnosticEvent.coreState, {'state': state}));
+    if (state == 'started') {
+      started(port);
+    } else {
+      stop();
+    }
+  }
 
   void started(int port) {
     if (!Platform.isAndroid) return;

@@ -83,12 +83,7 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
           CoreStarted() => 'started',
           CoreStopping() => 'stopping',
         };
-        unawaited(diagnostics.journal.record(DiagnosticEvent.coreState, {'state': state}));
-        if (event is CoreStarted) {
-          diagnostics.started(_configOptionsSnapshot?.mixedPort ?? ref.read(ConfigOptions.mixedPort));
-        } else if (event is CoreStopped || event is CoreStopping) {
-          diagnostics.stop();
-        }
+        diagnostics.stateChanged(state, _configOptionsSnapshot?.mixedPort ?? ref.read(ConfigOptions.mixedPort));
       }
       return switch (event) {
         CoreStopped() => Disconnected(event.getCoreAlert()),
