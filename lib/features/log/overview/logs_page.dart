@@ -1,12 +1,16 @@
+import 'dart:io';
+
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:gap/gap.dart';
+import 'package:hiddify/core/directories/directories_provider.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/failures.dart';
-import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/widget/adaptive_icon.dart';
+import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/diagnostics/most_diagnostics_provider.dart';
 import 'package:hiddify/features/log/data/log_data_providers.dart';
 import 'package:hiddify/features/log/model/log_level.dart';
 import 'package:hiddify/features/log/overview/logs_overview_notifier.dart';
@@ -23,34 +27,65 @@ class LogsPage extends HookConsumerWidget with PresLogger {
     final state = ref.watch(logsOverviewNotifierProvider);
     final notifier = ref.watch(logsOverviewNotifierProvider.notifier);
 
-    final debug = ref.watch(debugModeNotifierProvider);
     final pathResolver = ref.watch(logPathResolverProvider);
 
     final filterController = useTextEditingController(text: state.filter);
 
     // Выгрузка журналов нужна именно когда что-то сломалось — доступна всегда
-    final List<PopupMenuEntry> popupButtons = true
-        ? [
-            PopupMenuItem(
-              child: Text(t.pages.logs.shareCoreLogs),
-              onTap: () async {
-                await UriUtils.tryShareOrLaunchFile(
-                  Uri.parse(pathResolver.coreFile().path),
-                  fileOrDir: pathResolver.directory.uri,
-                );
-              },
-            ),
-            PopupMenuItem(
-              child: Text(t.pages.logs.shareAppLogs),
-              onTap: () async {
-                await UriUtils.tryShareOrLaunchFile(
-                  Uri.parse(pathResolver.appFile().path),
-                  fileOrDir: pathResolver.directory.uri,
-                );
-              },
-            ),
-          ]
-        : [];
+    final List<PopupMenuEntry> popupButtons = [
+      if (Platform.isAndroid)
+        PopupMenuItem(
+          child: const Text('Проверить соединение'),
+          onTap: () async {
+            final connected = ref.read(connectionNotifierProvider).valueOrNull?.isConnected ?? false;
+            if (!connected) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Сначала включите VPN.')));
+              return;
+            }
+            await ref.read(mostDiagnosticsProvider).check();
+            if (context.mounted) {
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('Проверка завершена. Результат — в диагностике Most.')));
+            }
+          },
+        ),
+      if (Platform.isAndroid)
+        PopupMenuItem(
+          child: const Text('Поделиться диагностикой без секретов'),
+          onTap: () async {
+            try {
+              final directories = ref.read(appDirectoriesProvider).requireValue;
+              final file = await ref.read(mostDiagnosticsProvider).journal.export(directories.tempDir);
+              await UriUtils.tryShareOrLaunchFile(file.uri, fileOrDir: directories.tempDir.uri);
+            } catch (_) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(const SnackBar(content: Text('Не удалось выгрузить диагностику. Повторите попытку.')));
+              }
+            }
+          },
+        ),
+      PopupMenuItem(
+        child: Text(t.pages.logs.shareCoreLogs),
+        onTap: () async {
+          await UriUtils.tryShareOrLaunchFile(
+            Uri.parse(pathResolver.coreFile().path),
+            fileOrDir: pathResolver.directory.uri,
+          );
+        },
+      ),
+      PopupMenuItem(
+        child: Text(t.pages.logs.shareAppLogs),
+        onTap: () async {
+          await UriUtils.tryShareOrLaunchFile(
+            Uri.parse(pathResolver.appFile().path),
+            fileOrDir: pathResolver.directory.uri,
+          );
+        },
+      ),
+    ];
 
     return Scaffold(
       appBar: AppBar(

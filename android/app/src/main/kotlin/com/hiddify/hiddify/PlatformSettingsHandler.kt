@@ -4,11 +4,14 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.util.Base64
 import com.google.gson.Gson
@@ -39,6 +42,7 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
         val gson = Gson()
 
         enum class Trigger(val method: String) {
+            MostNetworkState("most_network_state"),
             IsIgnoringBatteryOptimizations("is_ignoring_battery_optimizations"),
             RequestIgnoreBatteryOptimizations("request_ignore_battery_optimizations"),
             GetInstalledPackages("get_installed_packages"),
@@ -96,6 +100,30 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
     @SuppressLint("BatteryLife")
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            // Codex (OpenAI) — 12.11.2026: no SSID, IP, identifiers or browsing data.
+            Trigger.MostNetworkState.method -> {
+                result.runCatching {
+                    val manager = Application.application.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    val caps = manager.getNetworkCapabilities(manager.activeNetwork)
+                    val transport = when {
+                        caps == null -> "none"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+                        else -> "other"
+                    }
+                    success(mapOf(
+                        "sdk" to Build.VERSION.SDK_INT,
+                        "model" to Build.MODEL,
+                        "transport" to transport,
+                        "validated" to (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false),
+                        "internet" to (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: false),
+                        "system_vpn" to (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ?: false),
+                        "battery_exempt" to Application.powerManager.isIgnoringBatteryOptimizations(Application.application.packageName)
+                    ))
+                }
+            }
             Trigger.IsIgnoringBatteryOptimizations.method -> {
                 result.runCatching {
                     success(

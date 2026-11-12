@@ -171,6 +171,9 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     }
 
     override fun onServiceAlert(type: Alert, message: String?) {
+        if (type in setOf(Alert.EmptyConfiguration, Alert.CreateService, Alert.StartService, Alert.StartCommandServer)) {
+            releaseService()
+        }
         serviceAlerts.postValue(ServiceEvent(Status.Stopped, type, message))
     }
 

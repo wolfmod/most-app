@@ -1,16 +1,23 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:fpdart/fpdart.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/core/utils/exception_handler.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
+import 'package:hiddify/features/diagnostics/diagnostic_journal.dart';
+import 'package:hiddify/features/diagnostics/most_diagnostics_provider.dart';
 import 'package:hiddify/features/profile/data/profile_path_resolver.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/settings/notifier/warp_option/warp_option_notifier.dart';
+import 'package:hiddify/features/strict_mode/strict_mode_provider.dart';
+import 'package:hiddify/features/strict_mode/strict_server_policy.dart';
 import 'package:hiddify/hiddifycore/hiddify_core_service.dart';
-import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hiddify/singbox/model/core_status.dart';
+import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hiddify/utils/utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:meta/meta.dart';
@@ -67,34 +74,117 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
 
   @override
   Stream<ConnectionStatus> watchConnectionStatus() {
-    return singbox.watchStatus().map(
-      (event) => switch (event) {
+    return singbox.watchStatus().map((event) {
+      if (Platform.isAndroid) {
+        final diagnostics = ref.read(mostDiagnosticsProvider);
+        final state = switch (event) {
+          CoreStopped() => 'stopped',
+          CoreStarting() => 'starting',
+          CoreStarted() => 'started',
+          CoreStopping() => 'stopping',
+        };
+        unawaited(diagnostics.journal.record(DiagnosticEvent.coreState, {'state': state}));
+        if (event is CoreStarted) {
+          diagnostics.started(_configOptionsSnapshot?.mixedPort ?? ref.read(ConfigOptions.mixedPort));
+        } else if (event is CoreStopped || event is CoreStopping) {
+          diagnostics.stop();
+        }
+      }
+      return switch (event) {
         CoreStopped() => Disconnected(event.getCoreAlert()),
         CoreStarting() => const Connecting(),
         CoreStarted() => const Connected(),
         CoreStopping() => const Disconnecting(),
-      },
-    );
+      };
+    });
   }
 
   @override
-  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit) => setup().flatMap(
-    (_) => applyConfigOption(activeProfile).flatMap(
-      (_) => singbox.start(profilePathResolver.file(activeProfile.id).path, activeProfile.name, disableMemoryLimit),
-      // .mapLeft(UnexpectedConnectionFailure.new),
-    ),
-  );
+  TaskEither<ConnectionFailure, Unit> connect(ProfileEntity activeProfile, bool disableMemoryLimit) =>
+      Platform.isAndroid
+      ? _androidConnection(activeProfile, disableMemoryLimit, restart: false)
+      : setup().flatMap(
+          (_) => applyConfigOption(activeProfile).flatMap(
+            (_) =>
+                singbox.start(profilePathResolver.file(activeProfile.id).path, activeProfile.name, disableMemoryLimit),
+            // .mapLeft(UnexpectedConnectionFailure.new),
+          ),
+        );
 
   @override
-  TaskEither<ConnectionFailure, Unit> disconnect() => singbox.stop().mapLeft(UnexpectedConnectionFailure.new);
+  TaskEither<ConnectionFailure, Unit> disconnect() {
+    if (Platform.isAndroid) {
+      final diagnostics = ref.read(mostDiagnosticsProvider);
+      diagnostics.stop();
+      unawaited(diagnostics.journal.record(DiagnosticEvent.stopRequested));
+    }
+    return singbox.stop().mapLeft(UnexpectedConnectionFailure.new);
+  }
 
   @override
   TaskEither<ConnectionFailure, Unit> reconnect(ProfileEntity activeProfile, bool disableMemoryLimit) =>
-      applyConfigOption(activeProfile).flatMap(
-        (_) => singbox
-            .restart(profilePathResolver.file(activeProfile.id).path, activeProfile.name, disableMemoryLimit)
-            .mapLeft(UnexpectedConnectionFailure.new),
+      Platform.isAndroid
+      ? _androidConnection(activeProfile, disableMemoryLimit, restart: true)
+      : applyConfigOption(activeProfile).flatMap(
+          (_) => singbox
+              .restart(profilePathResolver.file(activeProfile.id).path, activeProfile.name, disableMemoryLimit)
+              .mapLeft(UnexpectedConnectionFailure.new),
+        );
+
+  // Codex (OpenAI) — 12.11.2026: pin is enforced BEFORE any Android core start.
+  TaskEither<ConnectionFailure, Unit> _androidConnection(
+    ProfileEntity profile,
+    bool disableMemoryLimit, {
+    required bool restart,
+  }) => TaskEither(() async {
+    if (ref.read(strictModeOperationBusyProvider)) {
+      return left(const ConnectionFailure.unexpected('Дождитесь сохранения настроек или завершения подключения.'));
+    }
+    ref.read(strictModeOperationBusyProvider.notifier).state = true;
+    final diagnostics = ref.read(mostDiagnosticsProvider);
+    unawaited(
+      diagnostics.journal.record(restart ? DiagnosticEvent.restartRequested : DiagnosticEvent.connectRequested, {
+        'strict': ref.read(strictModeProvider).enabled,
+      }),
+    );
+    try {
+      final init = restart ? TaskEither<ConnectionFailure, Unit>.of(unit) : setup();
+      final result = await init
+          .flatMap((_) => applyConfigOption(profile))
+          .flatMap(
+            (_) => _androidConfigPath(profile).flatMap(
+              (path) => restart
+                  ? singbox.restart(path, profile.name, disableMemoryLimit).mapLeft(UnexpectedConnectionFailure.new)
+                  : singbox.start(path, profile.name, disableMemoryLimit),
+            ),
+          )
+          .run();
+      result.match(
+        (error) => unawaited(
+          diagnostics.journal.record(DiagnosticEvent.result, {
+            'outcome': 'failed',
+            'failure_type': error.runtimeType.toString(),
+          }),
+        ),
+        (_) => unawaited(diagnostics.journal.record(DiagnosticEvent.result, {'outcome': 'ok'})),
       );
+      return result;
+    } finally {
+      ref.read(strictModeOperationBusyProvider.notifier).state = false;
+    }
+  });
+
+  TaskEither<ConnectionFailure, String> _androidConfigPath(ProfileEntity profile) => TaskEither.tryCatch(() async {
+    final original = profilePathResolver.file(profile.id);
+    final pin = ref.read(strictModeProvider);
+    if (!pin.enabled) return original.path;
+    final restricted = StrictServerPolicy.restrict(await original.readAsString(), pin, profile.id);
+    final target = profilePathResolver.file('${profile.id}.most-strict');
+    final temp = File('${target.path}.tmp');
+    await temp.writeAsString(restricted, flush: true);
+    await temp.rename(target.path);
+    return target.path;
+  }, (error, stack) => ConnectionFailure.unexpected(error, stack));
 
   @visibleForTesting
   TaskEither<ConnectionFailure, Unit> applyConfigOption(ProfileEntity prof) =>
@@ -102,8 +192,21 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
           .mapLeft((l) => ConnectionFailure.invalidConfigOption(null, l))
           .flatMap(
             (overridedOptions) => TaskEither.tryCatch(() async {
+              final strict = Platform.isAndroid && ref.read(strictModeProvider).enabled;
+              if (strict && overridedOptions.executeConfigAsIs) {
+                throw const ConnectionFailure.unexpected(
+                  'Строгий режим несовместим с запуском произвольного полного конфига. Отключите этот параметр.',
+                );
+              }
+              final effectiveOptions = strict
+                  ? overridedOptions.copyWith(
+                      warp: overridedOptions.warp.copyWith(enable: false),
+                      warp2: overridedOptions.warp2.copyWith(enable: false),
+                      enableClashApi: false,
+                    )
+                  : overridedOptions;
               final isWarpLicenseAgreed = ref.read(warpLicenseNotifierProvider);
-              final isWarpEnabled = overridedOptions.warp.enable || overridedOptions.warp2.enable;
+              final isWarpEnabled = effectiveOptions.warp.enable || effectiveOptions.warp2.enable;
               if (!isWarpLicenseAgreed && isWarpEnabled) {
                 final isAgreed = await ref.read(dialogNotifierProvider.notifier).showWarpLicense();
                 if (isAgreed == true) {
@@ -113,8 +216,9 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
                   throw const MissingWarpLicense();
                 }
               }
-              _configOptionsSnapshot = overridedOptions;
-              await singbox.changeOptions(overridedOptions).run();
+              _configOptionsSnapshot = effectiveOptions;
+              final changed = await singbox.changeOptions(effectiveOptions).run();
+              if (strict) changed.match((error) => throw ConnectionFailure.unexpected(error), (_) => unit);
               return unit;
             }, (err, st) => err is ConnectionFailure ? err : ConnectionFailure.unexpected(err, st)),
           );

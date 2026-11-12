@@ -140,6 +140,11 @@ class BoxService(
         try {
             status.postValue(Status.Starting)
             Log.d(TAG, "starting service")
+            if (Settings.strictServerModeEnabled && Settings.startCoreAfterStartingService) {
+                stopAndAlert(Alert.StartService,
+                    "Строгий режим: запускайте VPN из Most, чтобы проверить закреплённый сервер. Автозапуск старого маршрута запрещён.")
+                return
+            }
             withContext(Dispatchers.Main) {
                 notification.show(activeProfileName, R.string.status_starting)
             }
@@ -320,15 +325,10 @@ class BoxService(
     private suspend fun stopAndAlert(type: Alert, message: String? = null) {
         Settings.startedByUser = false
         withContext(Dispatchers.Main) {
-            if (receiverRegistered) {
-                service.unregisterReceiver(receiver)
-                receiverRegistered = false
-            }
-            notification.close()
             binder.broadcast { callback ->
                 callback.onServiceAlert(type.ordinal, message)
             }
-            status.value = Status.Stopped
+            stopService()
         }
     }
 

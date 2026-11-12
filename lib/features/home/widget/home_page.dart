@@ -1,7 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
-import 'package:go_router/go_router.dart';
 import 'package:gap/gap.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/constants.dart';
 import 'package:hiddify/core/router/bottom_sheets/bottom_sheets_notifier.dart';
@@ -12,6 +14,7 @@ import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
+import 'package:hiddify/features/strict_mode/strict_mode_panel.dart';
 import 'package:hiddify/gen/assets.gen.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -69,36 +72,47 @@ class HomePage extends HookConsumerWidget {
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _TopBar(profileName: activeProfile.valueOrNull?.name),
-              const Gap(12),
-              _StatusHeadline(isConnected: isConnected, isBusy: isBusy, accent: accent),
-              const Spacer(),
-              _Emblem(accent: accent, active: isConnected, busy: isBusy),
-              const Spacer(),
-              const _ServerCard(),
-              const Gap(16),
-              _ActionButton(
-                isConnected: isConnected,
-                isBusy: isBusy,
-                onPressed: () async => ref.read(connectionNotifierProvider.notifier).toggleConnection(),
-              ),
-              const Gap(12),
-              Text(
-                isConnected
-                    ? 'Весь трафик идёт через выбранный сервер'
-                    : 'Нажмите, чтобы включить защищённое соединение',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-              ),
-              const Gap(8),
-              Semantics(
-                label: t.pages.home.quickSettings,
-                child: const SizedBox.shrink(),
-              ),
-            ],
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final content = Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _TopBar(profileName: activeProfile.valueOrNull?.name),
+                  const Gap(12),
+                  _StatusHeadline(isConnected: isConnected, isBusy: isBusy, accent: accent),
+                  const Spacer(),
+                  _Emblem(accent: accent, active: isConnected, busy: isBusy),
+                  const Spacer(),
+                  const _ServerCard(),
+                  if (Platform.isAndroid) ...[const Gap(12), const StrictModePanel()],
+                  const Gap(16),
+                  _ActionButton(
+                    isConnected: isConnected,
+                    isBusy: isBusy,
+                    onPressed: () => ref.read(connectionNotifierProvider.notifier).toggleConnection(),
+                  ),
+                  const Gap(12),
+                  Text(
+                    isConnected
+                        ? (Platform.isAndroid
+                              ? 'Прямые маршруты работают по вашим правилам'
+                              : 'Весь трафик идёт через выбранный сервер')
+                        : 'Нажмите, чтобы включить защищённое соединение',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                  ),
+                  const Gap(8),
+                  Semantics(label: t.pages.home.quickSettings, child: const SizedBox.shrink()),
+                ],
+              );
+              if (!Platform.isAndroid) return content;
+              return SingleChildScrollView(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: IntrinsicHeight(child: content),
+                ),
+              );
+            },
           ),
         ),
       ),
@@ -158,7 +172,7 @@ class _StatusHeadline extends StatelessWidget {
     final title = isBusy
         ? 'Подключаемся…'
         : isConnected
-        ? 'Соединение защищено'
+        ? (Platform.isAndroid ? 'VPN включён' : 'Соединение защищено')
         : 'Защита выключена';
 
     return Column(
@@ -166,7 +180,11 @@ class _StatusHeadline extends StatelessWidget {
       children: [
         Row(
           children: [
-            Container(width: 8, height: 8, decoration: BoxDecoration(color: accent, shape: BoxShape.circle)),
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+            ),
             const Gap(8),
             Text(
               isConnected ? 'ПОДКЛЮЧЕНО' : (isBusy ? 'ПОДКЛЮЧЕНИЕ' : 'ОТКЛЮЧЕНО'),
@@ -179,10 +197,7 @@ class _StatusHeadline extends StatelessWidget {
           ],
         ),
         const Gap(6),
-        Text(
-          title,
-          style: theme.textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w800, height: 1.15),
-        ),
+        Text(title, style: theme.textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w800, height: 1.15)),
       ],
     );
   }
@@ -247,7 +262,8 @@ class _ServerCard extends ConsumerWidget {
     final selectedTag = group?.selected ?? '';
     final selected = group?.items.where((e) => e.tag == selectedTag).firstOrNull;
 
-    final isBalancer = (selected?.type ?? '').toLowerCase().contains('balancer') ||
+    final isBalancer =
+        (selected?.type ?? '').toLowerCase().contains('balancer') ||
         (selected == null && (proxy?.tagDisplay ?? '').contains('→'));
 
     final String name;
@@ -325,7 +341,7 @@ class _ActionButton extends StatelessWidget {
     return SizedBox(
       height: 58,
       child: FilledButton(
-        onPressed: isBusy ? null : () async => onPressed(),
+        onPressed: isBusy ? null : () => onPressed(),
         style: FilledButton.styleFrom(
           backgroundColor: isConnected ? theme.colorScheme.surfaceContainerHighest : theme.colorScheme.primary,
           foregroundColor: isConnected ? theme.colorScheme.onSurface : theme.colorScheme.onPrimary,

@@ -55,6 +55,19 @@ object Settings {
         get() = preferences.getString(SettingsKey.ACTIVE_CONFIG_PATH, "")!!
         set(value) = preferences.edit().putString(SettingsKey.ACTIVE_CONFIG_PATH, value).apply()
 
+    // Codex (OpenAI) — 12.11.2026: legacy boot/tile starts must not bypass a pin.
+    val strictServerModeEnabled: Boolean
+        get() {
+            val raw = preferences.getString("flutter.most_android_strict_server_v1", null)
+                ?: return false
+            return try {
+                val mode = JSONObject(raw)
+                mode.getInt("version") != 1 || mode.getBoolean("enabled")
+            } catch (_: Exception) {
+                true
+            }
+        }
+
     var activeProfileName: String
         get() = preferences.getString(SettingsKey.ACTIVE_PROFILE_NAME, "")!!
         set(value) = preferences.edit().putString(SettingsKey.ACTIVE_PROFILE_NAME, value).apply()
