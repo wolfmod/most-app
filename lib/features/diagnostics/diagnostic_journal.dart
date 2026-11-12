@@ -23,11 +23,16 @@ class DiagnosticJournal {
         safe[key] = value;
       } else if (const {'ms', 'http_status', 'sdk', 'session'}.contains(key) && value is int && value >= 0) {
         safe[key] = value;
-      } else if (key == 'transport' && const {'wifi', 'cellular', 'ethernet', 'vpn', 'other', 'none'}.contains(value)) {
-        safe[key] = (value! as String)!;
-      } else if (key == 'state' && const {'starting', 'started', 'stopping', 'stopped'}.contains(value)) {
-        safe[key] = (value! as String)!;
+      } else if (key == 'transport' &&
+          value is String &&
+          const {'wifi', 'cellular', 'ethernet', 'vpn', 'other', 'none'}.contains(value)) {
+        safe[key] = value;
+      } else if (key == 'state' &&
+          value is String &&
+          const {'starting', 'started', 'stopping', 'stopped'}.contains(value)) {
+        safe[key] = value;
       } else if (key == 'outcome' &&
+          value is String &&
           const {
             'ok',
             'failed',
@@ -39,7 +44,7 @@ class DiagnosticJournal {
             'ru_system',
             'vpn_https',
           }.contains(value)) {
-        safe[key] = (value! as String)!;
+        safe[key] = value;
       } else if (const {'app_version', 'core_version'}.contains(key) &&
           value is String &&
           RegExp(r'^[0-9A-Za-z.+-]{1,40}$').hasMatch(value)) {
@@ -58,7 +63,7 @@ class DiagnosticJournal {
     _pending++;
     final line =
         '${jsonEncode({'time': DateTime.now().toUtc().toIso8601String(), 'event': event.name, ...sanitize(data)})}\n';
-    _queue = _queue.then((_) async {
+    return _queue = _queue.then((_) async {
       try {
         await directory.create(recursive: true);
         if (await current.exists() && await current.length() + utf8.encode(line).length > maxBytes) {
@@ -72,7 +77,6 @@ class DiagnosticJournal {
         _pending--;
       }
     });
-    return _queue;
   }
 
   Future<File> export(Directory temporary) async {
