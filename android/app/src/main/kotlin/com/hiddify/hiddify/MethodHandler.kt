@@ -149,7 +149,6 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                             Log.w(TAG, "service is not running")
                             //    return@launch success(true)
                         }
-                        BoxService.stop()
                         // Иначе служба останется жить на привязке, а с ней и значок
                         // соединения в строке состояния телефона.
                         try {
@@ -157,6 +156,7 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
                         } catch (e: Exception) {
                             Log.e(TAG, "не удалось отпустить службу", e)
                         }
+                        BoxService.stop()
                         success(true)
                     }
                 }

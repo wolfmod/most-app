@@ -26,44 +26,56 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
 
     private val callback = ServiceCallback(callback)
     private var service: IService? = null
+    private var bindingRequested = false
+    private var reconnectAllowed = false
 
     val status get() = service?.status?.let { Status.values()[it] } ?: Status.Stopped
 
+    @Synchronized
     fun connect() {
+        reconnectAllowed = true
+        if (bindingRequested) return
         val intent =
             runBlocking {
                 withContext(Dispatchers.IO) {
                     Intent(context, Settings.serviceClass()).setAction(Action.SERVICE)
                 }
             }
-        context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
+        bindingRequested = context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
         Log.d(TAG, "request connect")
     }
 
+    // Codex (OpenAI) — 12.11.2026: an explicit stop must never recreate a binding.
+    @Synchronized
+    fun preventReconnect() {
+        reconnectAllowed = false
+    }
+
+    @Synchronized
     fun disconnect() {
+        reconnectAllowed = false
+        clearService()
         try {
-            context.unbindService(this)
+            if (bindingRequested) context.unbindService(this)
         } catch (_: IllegalArgumentException) {
         }
+        bindingRequested = false
         Log.d(TAG, "request disconnect")
     }
 
+    @Synchronized
     fun reconnect() {
-        try {
-            context.unbindService(this)
-        } catch (_: IllegalArgumentException) {
-        }
-        val intent =
-            runBlocking {
-                withContext(Dispatchers.IO) {
-                    Intent(context, Settings.serviceClass()).setAction(Action.SERVICE)
-                }
-            }
-        context.bindService(intent, this, AppCompatActivity.BIND_AUTO_CREATE)
+        disconnect()
+        connect()
         Log.d(TAG, "request reconnect")
     }
 
+    @Synchronized
     override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+        if (!reconnectAllowed) {
+            disconnect()
+            return
+        }
         val service = IService.Stub.asInterface(binder)
         this.service = service
         try {
@@ -75,17 +87,25 @@ class ServiceConnection(private val context: Context, callback: Callback, privat
         Log.d(TAG, "service connected")
     }
 
-    override fun onServiceDisconnected(name: ComponentName?) {
+    private fun clearService() {
+        val previousService = service
+        service = null
         try {
-            service?.unregisterCallback(callback)
+            if (register) previousService?.unregisterCallback(callback)
         } catch (e: RemoteException) {
             Log.e(TAG, "cleanup service connection", e)
         }
+    }
+
+    @Synchronized
+    override fun onServiceDisconnected(name: ComponentName?) {
+        clearService()
         Log.d(TAG, "service disconnected")
     }
 
+    @Synchronized
     override fun onBindingDied(name: ComponentName?) {
-        reconnect()
+        if (reconnectAllowed) reconnect() else disconnect()
         Log.d(TAG, "service dead")
     }
 

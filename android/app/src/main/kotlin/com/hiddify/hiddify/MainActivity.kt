@@ -37,6 +37,14 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     }
 
     private val connection = ServiceConnection(this, this)
+    private val serviceHandler = Handler(Looper.getMainLooper())
+    @Volatile private var releaseRequested = false
+    private val releaseConnection = Runnable {
+        if (releaseRequested) {
+            connection.disconnect()
+            releaseRequested = false
+        }
+    }
 
     val logList = LinkedList<String>()
     var logCallback: ((Boolean) -> Unit)? = null
@@ -62,6 +70,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
 
     @SuppressLint("NewApi")
     fun startService() {
+        cancelServiceRelease()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !ServiceNotification.checkPermission()) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
@@ -70,6 +79,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     }
 
     private fun startService0() {
+        cancelServiceRelease()
         lifecycleScope.launch(Dispatchers.IO) {
             if (Settings.rebuildServiceMode()) {
                 connection.reconnect()
@@ -129,6 +139,14 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
 
     override fun onServiceStatusChanged(status: Status) {
         serviceStatus.postValue(status)
+        if (status == Status.Stopped) {
+            serviceHandler.post {
+                if (releaseRequested) {
+                    serviceHandler.removeCallbacks(releaseConnection)
+                    releaseConnection.run()
+                }
+            }
+        }
     }
 
     /**
@@ -137,10 +155,19 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
      * Привязка (BIND_AUTO_CREATE) держит службу живой даже после того, как она себя
      * остановила, а пока жива служба сетевого соединения, система показывает значок
      * в строке состояния — он пропадал только после выгрузки приложения.
-     * Пауза нужна, чтобы служба успела завершить остановку до отвязки.
+     * Освобождаем по Stopped; таймер страхует потерю callback. Новый запуск
+     * отменяет старую остановку, чтобы она не отвязала новое соединение.
      */
     fun releaseService() {
-        Handler(Looper.getMainLooper()).postDelayed({ connection.disconnect() }, 1500)
+        releaseRequested = true
+        connection.preventReconnect()
+        serviceHandler.removeCallbacks(releaseConnection)
+        serviceHandler.postDelayed(releaseConnection, 1500)
+    }
+
+    private fun cancelServiceRelease() {
+        releaseRequested = false
+        serviceHandler.removeCallbacks(releaseConnection)
     }
 
     override fun onServiceAlert(type: Alert, message: String?) {
@@ -151,6 +178,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
 
 
     override fun onDestroy() {
+        cancelServiceRelease()
         connection.disconnect()
         super.onDestroy()
     }

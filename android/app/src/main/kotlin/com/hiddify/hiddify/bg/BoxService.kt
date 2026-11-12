@@ -261,17 +261,18 @@ class BoxService(
     }
 
     private fun stopService() {
-        if (status.value == Status.Stopped) return
+        if (status.value == Status.Stopped || status.value == Status.Stopping) return
         status.value = Status.Stopping
+        Settings.startedByUser = false
         if (receiverRegistered) {
-            service.unregisterReceiver(receiver)
+            cleanupStep("receiver") { service.unregisterReceiver(receiver) }
             receiverRegistered = false
         }
-        notification.close()
+        cleanupStep("notification") { notification.close() }
         GlobalScope.launch(Dispatchers.IO) {
             val pfd = fileDescriptor
             if (pfd != null) {
-                pfd.close()
+                cleanupStep("tun") { pfd.close() }
                 fileDescriptor = null
             }
 //            commandServer?.setService(null)
@@ -286,7 +287,7 @@ class BoxService(
 
 //            boxService = null
 //            Libbox.registerLocalDNSTransport(null)
-            DefaultNetworkMonitor.stop()
+            cleanupStep("network-monitor") { DefaultNetworkMonitor.stop() }
 
 //            commandServer?.apply {
 //                close()
@@ -295,11 +296,24 @@ class BoxService(
 //            commandServer = null
             Settings.startedByUser = false
             withContext(Dispatchers.Main) {
-                Mobile.close(4L)
-                status.value = Status.Stopped
-                service.stopSelf()
+                try {
+                    cleanupStep("core") { Mobile.close(4L) }
+                } finally {
+                    status.value = Status.Stopped
+                    service.stopSelf()
+                    cleanupStep("notification-final") { notification.close() }
+                }
             }
-            notification.close()
+        }
+    }
+
+    // Codex (OpenAI) — 12.11.2026: one failed cleanup must not skip stopSelf.
+    private inline fun cleanupStep(step: String, action: () -> Unit) {
+        try {
+            action()
+        } catch (e: Exception) {
+            // Avoid logging exception messages that may contain configuration secrets.
+            Log.e(TAG, "stop cleanup failed: $step (${e.javaClass.simpleName})")
         }
     }
 
