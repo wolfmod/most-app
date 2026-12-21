@@ -181,7 +181,7 @@ object MostRecovery {
         }
     }
 
-    private fun warn(vpn:VPNService) {
+    private fun warn(vpn:VPNService, offline:Boolean=false) {
         val manager=Application.notification
         val channel="most_connection_alerts"
         if(Build.VERSION.SDK_INT>=26) manager.createNotificationChannel(
@@ -189,6 +189,7 @@ object MostRecovery {
         val intent=PendingIntent.getActivity(vpn,44,Intent(vpn,MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val text=if(vpn.guarded) "Интернет приостановлен. Откройте Most для проверки."
+            else if (offline) "Ожидаем сеть. Most проверит связь после её появления."
             else "Защита не подтверждена. Проверьте настройки VPN в Android."
         runCatching {
             manager.notify(ALERT, NotificationCompat.Builder(vpn,channel).setSmallIcon(R.drawable.ic_stat_logo)
@@ -218,6 +219,11 @@ object MostRecovery {
             if(link?.ready!=true) {
                 if (stage!="waiting") record("network none")
                 stage="waiting"; latency=-1; policy.transition()
+                // Do not restart when offline. Warn only for sustained outages.
+                delay(2000)
+                if (epoch==generation && owner===vpn && live && DefaultNetworkListener.state.value?.ready!=true) {
+                    warn(vpn, offline=true)
+                }
                 continue
             }
             if(event=="link" && !Settings.networkChecks && !vpn.guarded && !manual) {
@@ -236,6 +242,10 @@ object MostRecovery {
             latency=result?:-1
             alternate=result==null && !alternate
             var step=policy.decide(now(),link.kind,true,result,Settings.recoveryEnabled,Settings.slowRecovery)
+            // No validated internet and repeated endpoint failures: park traffic
+            // and retry a short probe, without repeatedly restarting an offline core.
+            if(!link.validated && result==null && policy.failures>=3 && !forced)
+                step=RecoveryPolicy.Step.HOLD
             if(forced || (vpn.guarded && step==RecoveryPolicy.Step.HEALTHY && Settings.recoveryEnabled))
                 step=RecoveryPolicy.Step.RESTART
             record("#"+attempt+" "+event+" "+step.name+" "+latency+"ms")
@@ -259,7 +269,7 @@ object MostRecovery {
                     }
                     if(owner!==vpn || epoch!=generation || !live) continue
                     stage=if(vpn.guarded) "blocked" else "failed"
-                    warn(vpn);wait=15000
+                    warn(vpn);wait=if(link.validated) 15000 else 45000
                     if(step==RecoveryPolicy.Step.HOLD || !vpn.guarded) continue
                     try {
                         val request=request()
@@ -269,7 +279,7 @@ object MostRecovery {
                         if(owner!==vpn) break
                         check(response.core_state==CoreStates.STARTED)
                         delay(650)
-                        if(epoch==generation) queue.trySend("retry")
+                        if(epoch==generation && live) queue.trySend("retry")
                     } catch(e:CancellationException) { throw e }
                     catch(_:Exception) {
                         if(owner===vpn && live) {

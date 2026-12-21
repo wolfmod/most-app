@@ -89,18 +89,29 @@ jobs:
         env:
           MOST_SERVICE_ORIGIN: ${{ secrets.MOST_SERVICE_ORIGIN }}
         run: |
+          args=()
+          if [[ "$GITHUB_REF_NAME" == *-test.* ]]; then
+            args+=(--target-platform=android-arm64)
+          fi
           if [[ ! "$MOST_SERVICE_ORIGIN" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ ]]; then
             echo "::error::Set MOST_SERVICE_ORIGIN to an HTTPS origin without a trailing slash."
             exit 1
           fi
-          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --no-pub --release --split-per-abi --target lib/main_prod.dart --dart-define=MOST_CORE_VERSION=4.1.0
+          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --no-pub --release --split-per-abi --target lib/main_prod.dart --dart-define=MOST_CORE_VERSION=4.1.0 "${args[@]}"
           apk=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" | grep -F '95c450176da4d8cde7e24568eda6b4a495a24dbb3750d3f9d6f709902e9a0184'
+          mkdir -p dist
+          if [[ "$GITHUB_REF_NAME" == *-test.* ]]; then
+            cp "$apk" dist/
+          else
+            cp build/app/outputs/flutter-apk/app-*-release.apk dist/
+          fi
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          "$signer" verify --print-certs "$apk" | grep -F '95c450176da4d8cde7e24568eda6b4a495a24dbb3750d3f9d6f709902e9a0184'
 
       - uses: actions/upload-artifact@v4
         with:
           name: most-apk
-          path: build/app/outputs/flutter-apk/app-*-release.apk
+          path: dist/*.apk
           if-no-files-found: error
 
       - name: Релиз по тегу
@@ -109,5 +120,5 @@ jobs:
         with:
           prerelease: ${{ contains(github.ref_name, '-test') }}
           make_latest: ${{ contains(github.ref_name, '-test') && 'false' || 'true' }}
-          files: build/app/outputs/flutter-apk/app-*-release.apk
+          files: dist/*.apk
           fail_on_unmatched_files: true

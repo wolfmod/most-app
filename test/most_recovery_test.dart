@@ -44,7 +44,7 @@ void main() {
     if (icons != null)
       await (FontLoader('MaterialIcons')..addFont(File(icons).readAsBytes().then(ByteData.sublistView))).load();
     final font = File(r'C:\Windows\Fonts\segoeui.ttf');
-    if (await font.exists()) {
+    if (Platform.environment['MOST_UI_CAPTURE_DIR'] != null && await font.exists()) {
       await (FontLoader('MostTest')..addFont(font.readAsBytes().then(ByteData.sublistView))).load();
     }
   });
@@ -166,7 +166,11 @@ void main() {
       await capture(tester, 'health-$scale');
       await tester.tap(find.byIcon(Icons.apps_rounded));
       await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(find.text('Почта'), 200, scrollable: find.byType(Scrollable).first);
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Почта'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('KZ 1'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('KZ 1'));
       await tester.pumpAndSettle();
