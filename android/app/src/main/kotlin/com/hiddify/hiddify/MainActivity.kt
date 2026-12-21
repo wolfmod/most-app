@@ -93,7 +93,7 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
                     return@launch
                 }
             }
-            val intent = Intent(Application.application, Settings.serviceClass())
+            val intent = Intent(Application.application, Settings.serviceClass()).putExtra("most_flutter", true)
             withContext(Dispatchers.Main) {
                 ContextCompat.startForegroundService(this@MainActivity, intent)
             }

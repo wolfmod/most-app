@@ -1,0 +1,182 @@
+// Codex (OpenAI) — 21.12.2026
+// Headless widget checks. All connection/profile data is fake; no VPN/core starts.
+import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hiddify/core/preferences/preferences_provider.dart';
+import 'package:hiddify/core/theme/most_palette.dart';
+import 'package:hiddify/features/connection/model/connection_status.dart';
+import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/profile/model/profile_entity.dart';
+import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
+import 'dart:convert';
+import 'package:hiddify/features/diagnostics/app_routes.dart';
+import 'package:hiddify/features/diagnostics/connection_page.dart';
+import 'package:hiddify/features/settings/data/config_option_repository.dart';
+import 'package:hiddify/features/strict_mode/strict_mode_provider.dart';
+import 'package:hiddify/features/strict_mode/strict_server_policy.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _Connection extends ConnectionNotifier {
+  _Connection(this.connected);
+  final bool connected;
+  @override
+  Stream<ConnectionStatus> build() => Stream.value(connected ? const Connected() : const Disconnected());
+}
+
+class _Profile extends ActiveProfile {
+  @override
+  Stream<ProfileEntity?> build() => Stream.value(
+    ProfileEntity.local(id: 'test-profile', active: true, name: 'Тестовый профиль', lastUpdate: DateTime(2026, 11, 12)),
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    // Local visual captures use a real Cyrillic font if present; no font downloads.
+    final icons = Platform.environment['MOST_UI_ICONS'];
+    if (icons != null)
+      await (FontLoader('MaterialIcons')..addFont(File(icons).readAsBytes().then(ByteData.sublistView))).load();
+    final font = File(r'C:\Windows\Fonts\segoeui.ttf');
+    if (await font.exists()) {
+      await (FontLoader('MostTest')..addFont(font.readAsBytes().then(ByteData.sublistView))).load();
+    }
+  });
+  Future<void> capture(WidgetTester tester, String name) async {
+    final directory = Platform.environment['MOST_UI_CAPTURE_DIR'];
+    if (directory == null) return;
+    await tester.runAsync(() async {
+      final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(const Key('capture')));
+      final image = await boundary.toImage();
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      await Directory(directory).create(recursive: true);
+      await File('$directory/$name.png').writeAsBytes(bytes!.buffer.asUint8List());
+      image.dispose();
+    });
+  }
+
+  const profile =
+      '{"outbounds":[{"type":"vless","tag":"NL 1","server":"192.0.2.1","server_port":443},{"type":"vless","tag":"KZ 1","server":"192.0.2.2","server_port":443}]}';
+  final servers = StrictServerPolicy.catalog(profile);
+  Future<ProviderContainer> setup() async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final container = ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWith((ref) async => prefs),
+        activeProfileProvider.overrideWith(_Profile.new),
+        connectionNotifierProvider.overrideWith(() => _Connection(false)),
+        strictServerCatalogProvider.overrideWith((ref) async => servers),
+        healthProvider.overrideWith(
+          (ref) => Stream.value({
+            'stage': 'ok',
+            'validated': true,
+            'transport': 'wifi',
+            'uptime': 1654,
+            'ms': 92,
+            'v4': true,
+            'rate': 2401,
+            'frequency': 5180,
+            'rssi': -57,
+            'mtu': 1500,
+            'lastChange': 1746000040000,
+            'reconnects': 1,
+          }),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(sharedPreferencesProvider.future);
+    await container.read(activeProfileProvider.future);
+    await container.read(connectionNotifierProvider.future);
+    return container;
+  }
+
+  test('app pins survive rename, fail on missing/ambiguous servers, strict conflict and profile switch', () async {
+    final c = await setup();
+    final options = c.read(ConfigOptions.singboxConfigOptions).copyWith(enableTun: true, region: 'ru');
+    final rules = AppRoutes.read(
+      AppRoutes('p', {'org.example.mail': servers.last.identity, 'org.example.maps': servers.first.identity}).encode(),
+    );
+    String build(String config, {String id = 'p', StrictModeState pin = const StrictModeState()}) =>
+        rules.build(config, id, pin, options);
+    final raw = jsonDecode(build(profile.replaceFirst('KZ 1', 'KZ 2'))) as Map;
+    final route = raw['route'] as Map;
+    expect(route['find_process'], true);
+    expect(route['final'], 'select');
+    final apps = (route['rules'] as List).where((r) => r['package_name'] != null).toList();
+    expect(apps.first['outbound'], 'KZ 2');
+    expect(apps.last['outbound'], 'NL 1');
+    expect(raw['dns']['rules'][0]['server'], 'app-dns-0');
+    expect(raw['dns']['servers'][3]['detour'], 'KZ 2');
+    expect(raw['inbounds'][0]['type'], 'tun');
+    expect(() => build(profile, id: 'different'), throwsStateError);
+    expect(() => build(profile.replaceFirst('192.0.2.2', '192.0.2.1')), throwsStateError);
+    expect(() => build(profile.replaceFirst('192.0.2.1', '192.0.2.2')), throwsStateError);
+    expect(
+      () => build(
+        profile,
+        pin: StrictModeState(enabled: true, identity: servers.first.identity, profileId: 'p'),
+      ),
+      throwsStateError,
+    );
+    expect(() => AppRoutes.read('invalid'), throwsFormatException);
+    expect(() => AppRoutes.read(AppRoutes('p', {'ru.most.app': 'x'}).encode()), throwsFormatException);
+  });
+  for (final scale in [1.0, 2.0]) {
+    testWidgets('status, app assignment and protection $scale', (tester) async {
+      tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = await setup();
+      final channel = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      channel.setMockMethodCallHandler(
+        mostChannel,
+        (call) async => jsonEncode([
+          {'name': 'Почта', 'package-name': 'org.example.mail'},
+          {'name': 'Карты', 'package-name': 'org.example.maps'},
+        ]),
+      );
+      addTearDown(() => channel.setMockMethodCallHandler(mostChannel, null));
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: c,
+          child: MaterialApp(
+            theme: ThemeData(useMaterial3: true, colorScheme: MostPalette.darkScheme, fontFamily: 'MostTest'),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: const RepaintBoundary(
+              key: Key('capture'),
+              child: ConnectionPage(server: 'Автовыбор'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('VPN включён'), findsOneWidget);
+      await capture(tester, 'health-$scale');
+      await tester.tap(find.byIcon(Icons.apps_rounded));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Почта'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('KZ 1'));
+      await tester.pumpAndSettle();
+      final stored = c.read(sharedPreferencesProvider).requireValue.getString(AppRoutes.key);
+      expect(AppRoutes.read(stored).pins['org.example.mail'], servers.last.identity);
+      await capture(tester, 'routes-$scale');
+      await tester.tap(find.byIcon(Icons.shield_outlined));
+      await tester.pumpAndSettle();
+      await capture(tester, 'shield-$scale');
+      expect(tester.takeException(), isNull);
+    });
+  }
+}

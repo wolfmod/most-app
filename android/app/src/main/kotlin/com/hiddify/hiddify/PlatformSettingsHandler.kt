@@ -1,6 +1,7 @@
 package com.hiddify.hiddify
 
 import android.Manifest
+import com.hiddify.hiddify.bg.MostRecovery
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
@@ -97,9 +98,33 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
         @SerializedName("is-system-app") val isSystemApp: Boolean
     )
 
+    private inline fun MethodChannel.Result.reply(block:()->Any?) {
+        try { success(block()) } catch (_: Exception) {
+            error("most_unavailable","Функция недоступна. Проверьте настройки VPN.",null)
+        }
+    }
+
     @SuppressLint("BatteryLife")
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "most_cancel" -> result.reply { MostRecovery.cancelPending(); null }
+            "most_prepare" -> result.reply {
+                MostRecovery.prepare(call.argument<String>("path")!!,call.argument<String>("source")!!,
+                    call.argument<Int>("port")!!,call.argument<Boolean>("mapped")!!)
+                null
+            }
+            "most_status" -> result.reply { MostRecovery.snapshot() }
+            "most_check", "most_reconnect" -> {
+                MostRecovery.signal(if(call.method=="most_check") "check" else "manual")
+                result.success(null)
+            }
+            "most_speed" -> GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                result.reply { MostRecovery.measure() }
+            }
+            "most_vpn_settings" -> result.reply {
+                Application.application.startActivity(Intent("android.net.vpn.SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                null
+            }
             // Codex (OpenAI) — 12.11.2026: no SSID, IP, identifiers or browsing data.
             Trigger.MostNetworkState.method -> {
                 result.runCatching {
@@ -152,10 +177,10 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                 GlobalScope.launch {
                     result.runCatching {
                         val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                            PackageManager.GET_PERMISSIONS or PackageManager.MATCH_UNINSTALLED_PACKAGES
+                            PackageManager.GET_PERMISSIONS
                         } else {
                             @Suppress("DEPRECATION")
-                            PackageManager.GET_PERMISSIONS or PackageManager.GET_UNINSTALLED_PACKAGES
+                            PackageManager.GET_PERMISSIONS
                         }
                         val installedPackages =
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -170,7 +195,7 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                             }
                         val list = mutableListOf<AppItem>()
                         installedPackages.forEach {
-                            if (it.packageName != Application.application.packageName &&
+                            if (it.packageName != Application.application.packageName && it.packageName.contains(".") &&
                                 (it.requestedPermissions?.contains(Manifest.permission.INTERNET) == true
                                         || it.packageName == "android")
                             ) {
@@ -185,7 +210,7 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                         }
                         list.sortBy { it.name }
                         success(gson.toJson(list))
-                    }
+                    }.onFailure { result.error("apps","Список приложений недоступен",null) }
                 }
             }
 

@@ -123,6 +123,7 @@ class BoxService(
                 Action.SERVICE_CLOSE -> {
                     stopService()
                 }
+                Intent.ACTION_SCREEN_ON -> MostRecovery.signal("wake")
 
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -136,15 +137,11 @@ class BoxService(
 
 
     private var activeProfileName = ""
+    private var flutterStart = false
     private suspend fun startService() {
         try {
             status.postValue(Status.Starting)
             Log.d(TAG, "starting service")
-            if (Settings.strictServerModeEnabled && Settings.startCoreAfterStartingService) {
-                stopAndAlert(Alert.StartService,
-                    "Строгий режим: запускайте VPN из Most, чтобы проверить закреплённый сервер. Автозапуск старого маршрута запрещён.")
-                return
-            }
             withContext(Dispatchers.Main) {
                 notification.show(activeProfileName, R.string.status_starting)
             }
@@ -164,6 +161,10 @@ class BoxService(
                 }
             }
 
+            if (service is VPNService) {
+                if (status.value == Status.Stopping || status.value == Status.Stopped) return
+                MostRecovery.attach(service)
+            }
             DefaultNetworkMonitor.start()
             Libbox.setMemoryLimit(!Settings.disableMemoryLimit)
             val newService = try {
@@ -188,9 +189,12 @@ class BoxService(
             }
             status.postValue(Status.Started)
 
-            if (Settings.startCoreAfterStartingService){
+            if (!flutterStart && service is VPNService) {
+                MostRecovery.resumeSaved()
+            } else if (service !is VPNService && Settings.startCoreAfterStartingService) {
+                check(!Settings.strictServerModeEnabled && Settings.routeSettings.isEmpty())
                 Mobile.start("","")
-                }
+            }
 //            if (delayStart) {
 //                delay(1000L)
 //            }
@@ -267,6 +271,7 @@ class BoxService(
 
     private fun stopService() {
         if (status.value == Status.Stopped || status.value == Status.Stopping) return
+        if (service is VPNService) { MostRecovery.stop(service); service.releaseGuard() }
         status.value = Status.Stopping
         Settings.startedByUser = false
         if (receiverRegistered) {
@@ -334,13 +339,15 @@ class BoxService(
 
     @OptIn(DelicateCoroutinesApi::class)
     @Suppress("SameReturnValue")
-    internal fun onStartCommand(): Int {
+    internal fun onStartCommand(fromFlutter:Boolean=false): Int {
         if (status.value != Status.Stopped) return Service.START_NOT_STICKY
+        flutterStart = fromFlutter
         status.value = Status.Starting
 
         if (!receiverRegistered) {
             ContextCompat.registerReceiver(service, receiver, IntentFilter().apply {
                 addAction(Action.SERVICE_CLOSE)
+                addAction(Intent.ACTION_SCREEN_ON)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
                 }
@@ -367,6 +374,7 @@ class BoxService(
     }
 
     fun onDestroy() {
+        if (service is VPNService) { MostRecovery.stop(service); service.releaseGuard() }
         binder.close()
     }
 

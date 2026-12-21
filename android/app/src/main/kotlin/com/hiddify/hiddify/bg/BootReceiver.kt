@@ -21,13 +21,16 @@ class BootReceiver : BroadcastReceiver() {
 
             else -> return
         }
+        val pending=goAsync()
         GlobalScope.launch(Dispatchers.IO) {
-            if (Settings.startedByUser) {
+            try {
+            if (Settings.startedByUser && Settings.resumeEnabled) {
                 withContext(Dispatchers.Main) {
                     Settings.startCoreAfterStartingService=true //H
                     BoxService.start()
                 }
             }
+            } finally { pending.finish() }
         }
     }
 }

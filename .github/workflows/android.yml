@@ -15,8 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
 
     steps:
       - uses: actions/checkout@v4
@@ -54,26 +52,38 @@ jobs:
           mkdir -p android/app/libs
           curl -fL "https://github.com/hiddify/hiddify-core/releases/download/v${CORE_VERSION}/hiddify-lib-android.tar.gz" \
             | tar xz -C android/app/libs
-          ls -lh android/app/libs
+          echo '8bc1ce38bca2dd3e13022a4457336602490f2e7d063626a0192d89209a49d07e  android/app/libs/hiddify-core.aar' | sha256sum -c -
 
       - name: Зависимости и генерация
         run: |
-          flutter pub get
+          flutter pub get --enforce-lockfile
           dart run build_runner build --delete-conflicting-outputs
           dart run slang
 
-      # Ключ подписи хранится в секретах репозитория, в коде его нет.
-      # Без секретов сборка идёт с отладочной подписью — ставится, но обновлять поверх релизной нельзя.
-      - name: Ключ подписи
-        if: ${{ env.SIGNING_KEY != '' }}
+      - name: Проверки Most
         run: |
-          echo "$SIGNING_KEY" | base64 --decode > android/key.jks
-          {
-            echo "storeFile=$(pwd)/android/key.jks"
-            echo "storePassword=${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}"
-            echo "keyPassword=${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}"
-            echo "keyAlias=${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}"
-          } > android/key.properties
+          dart run test/strict_server_policy_check.dart
+          dart run test/diagnostic_journal_check.dart
+          flutter test --no-pub test/most_recovery_test.dart test/strict_mode_panel_test.dart
+
+      - name: Ключ подписи
+        env:
+          SIGNING_KEY: ${{ secrets.ANDROID_SIGNING_KEY }}
+          STORE_PASS: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+        run: |
+          test -n "$SIGNING_KEY" && test -n "$STORE_PASS" && test -n "$KEY_PASS" && test -n "$KEY_ALIAS" || exit 1
+          (
+            umask 077
+            printf '%s' "$SIGNING_KEY" | base64 --decode > android/key.jks
+            {
+              echo "storeFile=$(pwd)/android/key.jks"
+              echo "storePassword=$STORE_PASS"
+              echo "keyPassword=$KEY_PASS"
+              echo "keyAlias=$KEY_ALIAS"
+            } > android/key.properties
+          )
 
       - name: Сборка APK
         env:
@@ -83,15 +93,21 @@ jobs:
             echo "::error::Set MOST_SERVICE_ORIGIN to an HTTPS origin without a trailing slash."
             exit 1
           fi
-          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --release --split-per-abi --target lib/main_prod.dart
+          flutter build apk --dart-define="MOST_REPOSITORY=$GITHUB_REPOSITORY" --dart-define="MOST_SERVICE_ORIGIN=$MOST_SERVICE_ORIGIN" --no-pub --release --split-per-abi --target lib/main_prod.dart --dart-define=MOST_CORE_VERSION=4.1.0
+          apk=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" | grep -F '95c450176da4d8cde7e24568eda6b4a495a24dbb3750d3f9d6f709902e9a0184'
 
       - uses: actions/upload-artifact@v4
         with:
           name: most-apk
-          path: build/app/outputs/flutter-apk/*.apk
+          path: build/app/outputs/flutter-apk/app-*-release.apk
+          if-no-files-found: error
 
       - name: Релиз по тегу
         if: startsWith(github.ref, 'refs/tags/most-')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/app/outputs/flutter-apk/*.apk
+          prerelease: ${{ contains(github.ref_name, '-test') }}
+          make_latest: ${{ contains(github.ref_name, '-test') && 'false' || 'true' }}
+          files: build/app/outputs/flutter-apk/app-*-release.apk
+          fail_on_unmatched_files: true

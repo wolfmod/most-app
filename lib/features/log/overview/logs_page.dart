@@ -67,24 +67,26 @@ class LogsPage extends HookConsumerWidget with PresLogger {
             }
           },
         ),
-      PopupMenuItem(
-        child: Text(t.pages.logs.shareCoreLogs),
-        onTap: () async {
-          await UriUtils.tryShareOrLaunchFile(
-            Uri.parse(pathResolver.coreFile().path),
-            fileOrDir: pathResolver.directory.uri,
-          );
-        },
-      ),
-      PopupMenuItem(
-        child: Text(t.pages.logs.shareAppLogs),
-        onTap: () async {
-          await UriUtils.tryShareOrLaunchFile(
-            Uri.parse(pathResolver.appFile().path),
-            fileOrDir: pathResolver.directory.uri,
-          );
-        },
-      ),
+      if (!Platform.isAndroid)
+        PopupMenuItem(
+          child: Text(t.pages.logs.shareCoreLogs),
+          onTap: () async {
+            await UriUtils.tryShareOrLaunchFile(
+              Uri.parse(pathResolver.coreFile().path),
+              fileOrDir: pathResolver.directory.uri,
+            );
+          },
+        ),
+      if (!Platform.isAndroid)
+        PopupMenuItem(
+          child: Text(t.pages.logs.shareAppLogs),
+          onTap: () async {
+            await UriUtils.tryShareOrLaunchFile(
+              Uri.parse(pathResolver.appFile().path),
+              fileOrDir: pathResolver.directory.uri,
+            );
+          },
+        ),
     ];
 
     return Scaffold(

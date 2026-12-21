@@ -20,6 +20,14 @@ object Settings {
         context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
     }
 
+    val routeSettings: String get() = preferences.getString("flutter.most_routes_v1", "") ?: ""
+    val pinSettings: String get() = preferences.getString("flutter.most_android_strict_server_v1", "") ?: ""
+    val recoveryEnabled get() = preferences.getBoolean("flutter.most_recover", true)
+    val networkChecks get() = preferences.getBoolean("flutter.most_checks", true)
+    val slowRecovery get() = preferences.getBoolean("flutter.most_slow", false)
+    val detailed get() = preferences.getBoolean("flutter.most_details", false)
+    val resumeEnabled get() = preferences.getBoolean("flutter.most_resume", true)
+
     private const val LIST_IDENTIFIER = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBhIGxpc3Qu"
 
     var perAppProxyMode: String

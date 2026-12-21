@@ -88,7 +88,9 @@ class DiagnosticJournal {
         try {
           final entry = jsonDecode(line) as Map<String, dynamic>;
           final event = DiagnosticEvent.values.byName(entry['event'] as String);
-          final time = DateTime.parse(entry['time'] as String).toUtc().toIso8601String();
+          final when = DateTime.parse(entry['time'] as String).toUtc();
+          if (DateTime.now().toUtc().difference(when) > const Duration(days: 2)) continue;
+          final time = when.toIso8601String();
           lines.add(jsonEncode({'time': time, 'event': event.name, ...sanitize(entry)}));
         } catch (_) {
           /* Ignore an incomplete last line after process termination. */

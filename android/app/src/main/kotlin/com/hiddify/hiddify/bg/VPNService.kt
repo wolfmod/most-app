@@ -26,7 +26,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     private val service = BoxService(this, this)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) =
-        service.onStartCommand()
+        service.onStartCommand(intent?.getBooleanExtra("most_flutter", false) == true)
 
     override fun onBind(intent: Intent): IBinder {
         val binder = super.onBind(intent)
@@ -49,7 +49,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     }
 
     override fun autoDetectInterfaceControl(fd: Int) {
-        protect(fd)
+        check(protect(fd)) { "Cannot protect VPN socket" }
     }
 
     var systemProxyAvailable = false
@@ -74,6 +74,25 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
         }
     }
 
+    @Volatile private var blocked: ParcelFileDescriptor? = null
+    val guarded get() = blocked != null
+    @Synchronized fun blockApplications(): Boolean {
+        if (MostRecovery.owner !== this) return false
+        if (guarded) return true
+        // Park both address families in an unread TUN. No forwarding or DNS fallback.
+        return runCatching {
+            blocked = Builder().setSession("Most • Пауза")
+                .addAddress("192.0.2.1", 30).addAddress("fd00:1234::1", 126)
+                .addRoute("0.0.0.0", 0).addRoute("::", 0)
+                .addDnsServer("192.0.2.2").establish()
+            guarded
+        }.getOrDefault(false)
+    }
+    @Synchronized fun releaseGuard() {
+        runCatching { blocked?.close() }
+        blocked = null
+    }
+
     override fun openTun(options: TunOptions): Int {
         var hasPermission = false
         for (i in 0 until 20) {
@@ -92,7 +111,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
 //        service.fileDescriptor?.close()
 
         val builder = Builder()
-            .setSession("hiddify")
+            .setSession("Most")
             .setMtu(options.mtu)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -207,9 +226,16 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
             systemProxyEnabled = false
         }
 
-        val pfd = builder.establish() ?: error("android: the application is not prepared or is revoked")
-        service.fileDescriptor = pfd
-        return pfd.fd
+        synchronized(this) {
+            check(MostRecovery.owner === this)
+            val pfd = builder.establish() ?: error("android: the application is not prepared or is revoked")
+            val previous = service.fileDescriptor
+            service.fileDescriptor = pfd
+            runCatching { previous?.close() }
+            releaseGuard()
+            MostRecovery.established()
+            return pfd.fd
+        }
     }
 
 //    override fun writeLog(message: String) = service.writeLog(message)

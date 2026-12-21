@@ -29,7 +29,7 @@ class MostDiagnostics {
   MostDiagnostics(this.journal);
   final DiagnosticJournal journal;
   static const _channel = MethodChannel('com.hiddify.app/platform');
-  Timer? _timer;
+
   int _session = 0;
   int _port = 0;
   bool _checking = false;
@@ -53,15 +53,12 @@ class MostDiagnostics {
     stop();
     _port = port;
     _connected = true;
-    _timer ??= Timer.periodic(const Duration(seconds: 60), (_) => unawaited(check()));
-    unawaited(check());
+    // Background probes are owned by the Android VPN service.
   }
 
   void stop() {
     _connected = false;
     _session++;
-    _timer?.cancel();
-    _timer = null;
   }
 
   Future<void> check() async {

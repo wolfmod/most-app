@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:hiddify/features/diagnostics/connection_page.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -62,7 +63,12 @@ class HomePage extends HookConsumerWidget {
       return null;
     }, const []);
 
-    final accent = isConnected
+    final health = Platform.isAndroid && isConnected
+        ? ((ref.watch(healthProvider).valueOrNull?['stage'] as String?) ?? 'checking')
+        : null;
+    final accent = health != null && health != 'ok'
+        ? (['blocked', 'failed'].contains(health) ? theme.colorScheme.error : MostPalette.connecting)
+        : isConnected
         ? MostPalette.connected
         : isBusy
         ? MostPalette.connecting
@@ -79,9 +85,9 @@ class HomePage extends HookConsumerWidget {
                 children: [
                   _TopBar(profileName: activeProfile.valueOrNull?.name),
                   const Gap(12),
-                  _StatusHeadline(isConnected: isConnected, isBusy: isBusy, accent: accent),
+                  _StatusHeadline(health: health, isConnected: isConnected, isBusy: isBusy, accent: accent),
                   const Spacer(),
-                  _Emblem(accent: accent, active: isConnected, busy: isBusy),
+                  _Emblem(accent: accent, active: isConnected && (health == null || health == "ok"), busy: isBusy),
                   const Spacer(),
                   const _ServerCard(),
                   if (Platform.isAndroid) ...[const Gap(12), const StrictModePanel()],
@@ -133,11 +139,28 @@ class _TopBar extends ConsumerWidget {
       children: [
         Assets.images.logo.image(height: 26),
         const Gap(10),
-        Text(
-          Constants.appName,
-          style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, letterSpacing: .2),
+        Expanded(
+          child: Text(
+            Constants.appName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, letterSpacing: .2),
+          ),
         ),
-        const Spacer(),
+        if (Platform.isAndroid)
+          IconButton(
+            tooltip: 'Связь и маршруты',
+            icon: const Icon(Icons.monitor_heart_outlined),
+            onPressed: () {
+              final proxy = ref.read(activeProxyNotifierProvider).valueOrNull;
+              final name = proxy?.tagDisplay ?? 'Не выбран';
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ConnectionPage(server: name.contains('→') ? 'Автовыбор' : name),
+                ),
+              );
+            },
+          ),
         IconButton(
           tooltip: 'Профили',
           icon: const Icon(Icons.swap_horiz_rounded),
@@ -159,7 +182,8 @@ class _TopBar extends ConsumerWidget {
 }
 
 class _StatusHeadline extends StatelessWidget {
-  const _StatusHeadline({required this.isConnected, required this.isBusy, required this.accent});
+  final String? health;
+  const _StatusHeadline({required this.health, required this.isConnected, required this.isBusy, required this.accent});
 
   final bool isConnected;
   final bool isBusy;
@@ -169,7 +193,9 @@ class _StatusHeadline extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
-    final title = isBusy
+    final title = health != null
+        ? (stageNames[health] ?? 'Проверка связи…')
+        : isBusy
         ? 'Подключаемся…'
         : isConnected
         ? (Platform.isAndroid ? 'VPN включён' : 'Соединение защищено')
@@ -187,7 +213,11 @@ class _StatusHeadline extends StatelessWidget {
             ),
             const Gap(8),
             Text(
-              isConnected ? 'ПОДКЛЮЧЕНО' : (isBusy ? 'ПОДКЛЮЧЕНИЕ' : 'ОТКЛЮЧЕНО'),
+              health != null && health != 'ok'
+                  ? 'КОНТРОЛЬ СВЯЗИ'
+                  : isConnected
+                  ? 'ПОДКЛЮЧЕНО'
+                  : (isBusy ? 'ПОДКЛЮЧЕНИЕ' : 'ОТКЛЮЧЕНО'),
               style: theme.textTheme.labelSmall?.copyWith(
                 color: accent,
                 fontWeight: FontWeight.w700,

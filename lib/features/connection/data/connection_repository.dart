@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/services.dart';
+import 'package:hiddify/core/preferences/preferences_provider.dart';
+import 'package:hiddify/features/diagnostics/app_routes.dart';
 
 import 'package:fpdart/fpdart.dart';
 import 'package:hiddify/core/model/directories.dart';
@@ -113,7 +116,14 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
       diagnostics.stop();
       unawaited(diagnostics.journal.record(DiagnosticEvent.stopRequested));
     }
-    return singbox.stop().mapLeft(UnexpectedConnectionFailure.new);
+    return TaskEither(() async {
+      if (Platform.isAndroid) {
+        try {
+          await const MethodChannel('com.hiddify.app/platform').invokeMethod<void>('most_cancel').timeout(const Duration(seconds:1));
+        } catch (_) { /* Explicit stop always proceeds. */ }
+      }
+      return singbox.stop().mapLeft(UnexpectedConnectionFailure.new).run();
+    });
   }
 
   @override
@@ -172,13 +182,27 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
   TaskEither<ConnectionFailure, String> _androidConfigPath(ProfileEntity profile) => TaskEither.tryCatch(() async {
     final original = profilePathResolver.file(profile.id);
     final pin = ref.read(strictModeProvider);
-    if (!pin.enabled) return original.path;
-    final restricted = StrictServerPolicy.restrict(await original.readAsString(), pin, profile.id);
-    final target = profilePathResolver.file('${profile.id}.most-strict');
-    final temp = File('${target.path}.tmp');
-    await temp.writeAsString(restricted, flush: true);
-    await temp.rename(target.path);
-    return target.path;
+    final routes = AppRoutes.read(ref.read(sharedPreferencesProvider).requireValue.getString(AppRoutes.key));
+    final options = _configOptionsSnapshot!;
+    final mapped = routes.pins.isNotEmpty;
+    final target = profilePathResolver.file(mapped ? '${profile.id}.most-routes' : '${profile.id}.most-strict');
+    final path = (!mapped && !pin.enabled) ? original.path : target.path;
+    if (mapped || pin.enabled) {
+      final text = await original.readAsString();
+      final restricted = mapped
+          ? routes.build(text, profile.id, pin, options)
+          : StrictServerPolicy.restrict(text, pin, profile.id);
+      final temp = File('${target.path}.tmp');
+      await temp.writeAsString(restricted, flush: true);
+      await temp.rename(target.path);
+    }
+    await const MethodChannel('com.hiddify.app/platform').invokeMethod<void>('most_prepare', {
+      'port': options.mixedPort,
+      'path': path,
+      'mapped': mapped,
+      'source': original.path,
+    });
+    return path;
   }, (error, stack) => ConnectionFailure.unexpected(error, stack));
 
   @visibleForTesting
@@ -213,7 +237,8 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
               }
               _configOptionsSnapshot = effectiveOptions;
               final changed = await singbox.changeOptions(effectiveOptions).run();
-              if (strict) changed.match((error) => throw ConnectionFailure.unexpected(error), (_) => unit);
+              if (strict || Platform.isAndroid)
+                changed.match((error) => throw ConnectionFailure.unexpected(error), (_) => unit);
               return unit;
             }, (err, st) => err is ConnectionFailure ? err : ConnectionFailure.unexpected(err, st)),
           );
