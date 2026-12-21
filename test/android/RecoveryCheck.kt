@@ -29,5 +29,25 @@ fun main() {
     repeat(2){check(sample(2200,slow=true)==HEALTHY)}
     check(sample(2200,slow=true)==REFRESH)
     check(sample(2300,kind="cellular",slow=true)==HEALTHY)
+    p.onReady("wifi-a")
+    check(sample()==CONFIRM && sample()==REFRESH)
+    for (delay in listOf(0, 16, 31, 61, 121, 241)) {
+        t += delay*1000
+        check(sample()==RESTART)
+    }
+    check(sample(online=false)==WAIT)
+    p.onReady("wifi-a")
+    check(sample()==CONFIRM && sample()==REFRESH && sample()==HOLD)
+    p.onReady("mobile")
+    check(sample()==CONFIRM && sample()==REFRESH && sample()==RESTART)
+    p.onReady("mobile")
+    check(sample()==HOLD)
+    t+=16000
+    check(sample()==RESTART)
+    p.onReady("wifi-b")
+    check(sample()==CONFIRM && sample()==REFRESH && sample()==RESTART)
+    p.onReady("unvalidated")
+    repeat(10) { check(p.decide(++t,"wifi",true,null,true,false,false)!=RESTART) }
+    check(sample()==RESTART)
     println("RecoveryPolicy OK")
 }

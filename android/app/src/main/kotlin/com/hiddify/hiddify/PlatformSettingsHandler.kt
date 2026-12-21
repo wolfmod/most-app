@@ -34,11 +34,13 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
     PluginRegistry.ActivityResultListener {
     private var channel: MethodChannel? = null
     private var activity: Activity? = null
+    private var pendingReport: Pair<ByteArray,MethodChannel.Result>? = null
     private lateinit var ignoreRequestResult: MethodChannel.Result
 
     companion object {
         const val channelName = "com.hiddify.app/platform"
 
+        const val SAVE_REPORT = 44141
         const val REQUEST_IGNORE_BATTERY_OPTIMIZATIONS = 44
         val gson = Gson()
 
@@ -81,10 +83,30 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
     }
 
     override fun onDetachedFromActivity() {
+        pendingReport?.second?.error("detached","Окно закрыто",null)
+        pendingReport=null
         activity = null
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        if (requestCode == SAVE_REPORT) {
+            val (bytes, result)=pendingReport ?: return false
+            pendingReport=null
+            if(resultCode==Activity.RESULT_CANCELED) {
+                result.success(false)
+                return true
+            }
+            val uri=data?.data
+            GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                result.reply {
+                    check(resultCode==Activity.RESULT_OK && uri?.scheme=="content")
+                    checkNotNull(Application.application.contentResolver.openOutputStream(checkNotNull(uri),"wt"))
+                        .use { it.write(bytes); it.flush() }
+                    true
+                }
+            }
+            return true
+        }
         if (requestCode == REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) {
             ignoreRequestResult.success(resultCode == Activity.RESULT_OK)
             return true
@@ -107,6 +129,23 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
     @SuppressLint("BatteryLife")
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "most_save_report" -> GlobalScope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                if (pendingReport!=null) return@launch result.error("busy","Уже открыто",null)
+                try {
+                    val bytes=checkNotNull(call.argument<ByteArray>("bytes"))
+                    require(bytes.size in 1..524288)
+                    pendingReport=bytes to result
+                    val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type="text/plain"
+                        putExtra(Intent.EXTRA_TITLE,"Most-"+System.currentTimeMillis()+".txt")
+                    }
+                    checkNotNull(activity).startActivityForResult(intent,SAVE_REPORT)
+                } catch (_:Exception) {
+                    pendingReport=null
+                    result.error("save_failed","Сохранение недоступно",null)
+                }
+            }
             "most_cancel" -> result.reply { MostRecovery.cancelPending(); null }
             "most_prepare" -> result.reply {
                 MostRecovery.prepare(call.argument<String>("path")!!,call.argument<String>("source")!!,

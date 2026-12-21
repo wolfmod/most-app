@@ -205,7 +205,12 @@ class HiddifyCoreService with InfraLogger {
       loggy.debug("stopping");
       var errMsg = "";
       try {
-        await core.bgClient.stop(Empty());
+        final stopping = core.bgClient.stop(Empty());
+        if (Platform.isAndroid) {
+          await stopping.timeout(const Duration(seconds: 3));
+        } else {
+          await stopping;
+        }
       } on GrpcError catch (e) {
         if (e.code == StatusCode.unknown && !(e.message?.contains("HTTP/2") ?? false)) {
           errMsg = e.message ?? "failed to stop core: $e";

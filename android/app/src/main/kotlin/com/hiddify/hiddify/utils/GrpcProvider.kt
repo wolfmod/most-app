@@ -54,6 +54,15 @@ object GrpcClientProvider {
         .build()
 
 
+    fun recoveryClient(): CoreClient = GrpcClient.Builder()
+        .client(okHttpClient.newBuilder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .callTimeout(15, TimeUnit.SECONDS)
+            .build())
+        .baseUrl("http://127.0.0.1:${Settings.grpcServiceModePort}")
+        .build().create(CoreClient::class)
+
     private fun socketFactoryAndTrustManager(): Pair<SSLSocketFactory, X509TrustManager> {
         val trustManager: X509TrustManager
         val sslSocketFactory: SSLSocketFactory

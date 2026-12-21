@@ -10,8 +10,18 @@ internal class RecoveryPolicy {
     private var attempts = 0
     private var slow = 0
     private val baseline = mutableMapOf<String,Long>()
+    private var networkKey: Any? = null
+    // Only a different usable network clears the restart budget. A DNS or
+    // validation callback on the same network must not trigger a restart loop.
+    fun onReady(key: Any) {
+        if (key == networkKey) return
+        networkKey = key
+        transition()
+        next = 0
+        attempts = 0
+    }
     fun transition() { failures=0; slow=0 }
-    fun decide(now:Long, kind:String, ready:Boolean, elapsed:Long?, auto:Boolean, detectSlow:Boolean): Step {
+    fun decide(now:Long, kind:String, ready:Boolean, elapsed:Long?, auto:Boolean, detectSlow:Boolean, validated:Boolean=true): Step {
         if(!ready) { transition(); return Step.WAIT }
         if(elapsed!=null) {
             val usual=baseline[kind]
@@ -27,13 +37,14 @@ internal class RecoveryPolicy {
             }
             failures=0
             attempts=0
+            next=0
             return Step.HEALTHY
         }
         failures++
         if(failures==1) return Step.CONFIRM
         if(!auto) return Step.HOLD
         if(failures==2) return Step.REFRESH
-        if(now<next) return Step.HOLD
+        if(!validated || now<next) return Step.HOLD
         next=now+(15000L shl minOf(attempts++,4))
         return Step.RESTART
     }

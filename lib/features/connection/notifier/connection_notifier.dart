@@ -154,6 +154,11 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }).run();
   }
 
+  Future<void> stopNativeSession() async {
+    await ref.read(Preferences.startedByUser.notifier).update(false);
+    await _disconnect();
+  }
+
   Future<void> _disconnect() async {
     await _connectionRepo.disconnect().mapLeft((err) {
       loggy.warning("error disconnecting", err);

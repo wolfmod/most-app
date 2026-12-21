@@ -1,20 +1,19 @@
 // Codex (OpenAI) — 21.12.2026
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:hiddify/core/directories/directories_provider.dart';
+
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/diagnostics/app_routes.dart';
-import 'package:hiddify/features/diagnostics/most_diagnostics_provider.dart';
+import 'package:hiddify/features/diagnostics/report_page.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/strict_mode/strict_mode_provider.dart';
 import 'package:hiddify/features/strict_mode/strict_server_policy.dart';
-import 'package:hiddify/utils/utils.dart';
+
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 const mostChannel = MethodChannel('com.hiddify.app/platform');
@@ -92,17 +91,7 @@ class _Page extends ConsumerState<ConnectionPage> {
     setState(() => busy = true);
     try {
       if (command == 'export') {
-        final dir = ref.read(appDirectoriesProvider).requireValue.tempDir;
-        final file = await ref.read(mostDiagnosticsProvider).journal.export(dir);
-        final status = await mostChannel.invokeMapMethod<String, dynamic>('most_status');
-        for (final item in (status?['history'] as List? ?? const []).whereType<String>()) {
-          if (RegExp(
-            r'^\d{13} (network (wifi|cellular|ethernet|none|other)|#\d+ (verified \d+ms|restart-failed|[a-z]+ [A-Z]+ -?\d+ms))$',
-          ).hasMatch(item)) {
-            await file.writeAsString('\n' + jsonEncode({'recovery': item}), mode: FileMode.append);
-          }
-        }
-        await UriUtils.tryShareOrLaunchFile(file.uri, fileOrDir: dir.uri);
+        await openDiagnosticsReport(context, ref);
       } else if (command == 'speed') {
         final ok = await showDialog<bool>(
           context: context,
@@ -202,9 +191,18 @@ class _Page extends ConsumerState<ConnectionPage> {
     final freq = d['frequency'] as int?;
     final wifi = d['transport'] == 'wifi';
     final records = (d['history'] as List? ?? const []).whereType<String>().toList().reversed;
-    final canCheck = (!busy && (connected || d['guard'] == true));
+    final canCheck = !busy && (d['active'] == true || (d['active'] == null && connected));
     return Scaffold(
-      appBar: AppBar(title: Text(['Диагностика', 'Маршруты', 'Защита'][tab])),
+      appBar: AppBar(
+        title: Text(['Диагностика', 'Маршруты', 'Защита'][tab]),
+        actions: [
+          IconButton(
+            tooltip: 'Отчёт о соединении',
+            onPressed: busy ? null : () => action('export'),
+            icon: const Icon(Icons.article_outlined),
+          ),
+        ],
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: tab,
         onDestinationSelected: (i) => setState(() => tab = i),
@@ -223,6 +221,9 @@ class _Page extends ConsumerState<ConnectionPage> {
                   if (tab == 0) ...[
                     if (busy) const LinearProgressIndicator(),
                     box(stageNames[status] ?? 'Проверка', [
+                      if (d['guard'] == true) const Text('Трафик приостановлен до восстановления VPN.'),
+                      if (d['error'] is String && (d['error'] as String).isNotEmpty)
+                        line('Последняя ошибка', _describe(d['error'] as String)),
                       line('Сервер', widget.server),
                       line('HTTPS через Most', _fmt(d['ms'], 'мс')),
                       line('Время работы', Duration(seconds: (d['uptime'] as int?) ?? 0).toString().split('.').first),
@@ -242,7 +243,9 @@ class _Page extends ConsumerState<ConnectionPage> {
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
                         ),
-                        onPressed: canCheck ? () => action('reconnect') : null,
+                        onPressed: canCheck && d['ready'] != false && status != 'recovering'
+                            ? () => action('reconnect')
+                            : null,
                         child: const Text('Переподключить VPN', textAlign: TextAlign.center),
                       ),
                     ]),
@@ -257,7 +260,12 @@ class _Page extends ConsumerState<ConnectionPage> {
                             }[d['transport']] ??
                             'Нет данных',
                       ),
-                      line('Проверка Android', d['validated'] == true ? 'Интернет доступен' : 'Нет подтверждения'),
+                      line('Проверка Android', d['validated'] == true ? 'Сеть подтверждена' : 'Нет подтверждения'),
+                      if (d['battery_exempt'] is bool)
+                        line(
+                          'Экономия батареи',
+                          d['battery_exempt'] == true ? 'Без ограничений' : 'Возможны ограничения',
+                        ),
                       if (wifi) ...[
                         line('Диапазон', _band(freq)),
                         line('Частота', _fmt(freq, 'МГц')),
@@ -293,8 +301,8 @@ class _Page extends ConsumerState<ConnectionPage> {
                           ),
                       TextButton.icon(
                         onPressed: busy ? null : () => action('export'),
-                        icon: const Icon(Icons.ios_share),
-                        label: const Text('Экспортировать отчёт'),
+                        icon: const Icon(Icons.article_outlined),
+                        label: const Text('Отчёт о соединении'),
                       ),
                     ]),
                   ] else ...[
@@ -361,7 +369,24 @@ String _describe(String original) {
     'CONFIRM': 'Повторная проверка',
     'REFRESH': 'Обновление транспорта',
     'RESTART': 'Переподключение',
-    'HOLD': 'Ожидание',
+    'HOLD': 'Пауза до повтора',
+    'service stopped': 'Служба остановлена',
+    'rebuild': 'Полный запуск ядра',
+    'probe refused': 'Прокси отклонил соединение',
+    'probe timeout': 'Истекло время проверки',
+    'probe ': 'Проверка · ',
+    'profile ': 'Профиль · ',
+    'guard ': 'Блокировка · ',
+    'restart ': 'Перезапуск · ',
+    'tun ': 'Интерфейс VPN · ',
+    'setup ': 'Подготовка ядра · ',
+    'close ': 'Остановка ядра · ',
+    'core-': 'код ядра ',
+    'timeout': 'тайм-аут',
+    'failed': 'ошибка',
+    'refused': 'соединение отклонено',
+    'permission': 'нет разрешения',
+    ' io': ' ошибка ввода-вывода',
     '-1ms': '',
     'ms': ' мс',
     'start ': 'Старт · ',
@@ -392,6 +417,7 @@ class _Routes extends ConsumerState<RoutesPage> {
   Future<void> save(String app, String? identity) async {
     if (working ||
         ref.read(strictModeOperationBusyProvider) ||
+        ref.read(healthProvider).valueOrNull?['active'] == true ||
         ref.read(connectionNotifierProvider).valueOrNull is! Disconnected)
       return;
     final lock = ref.read(strictModeOperationBusyProvider.notifier);
@@ -434,6 +460,7 @@ class _Routes extends ConsumerState<RoutesPage> {
     final choices = ref.watch(strictServerCatalogProvider);
     final servers = choices.valueOrNull ?? <StrictServerChoice>[];
     final enabled =
+        ref.watch(healthProvider).valueOrNull?['active'] != true &&
         ref.watch(connectionNotifierProvider).valueOrNull is Disconnected &&
         !ref.watch(strictModeOperationBusyProvider);
     AppRoutes saved;

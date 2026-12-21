@@ -138,6 +138,39 @@ class BoxService(
 
     private var activeProfileName = ""
     private var flutterStart = false
+    private val coreLock = Any()
+
+    private fun setupCore() {
+        Libbox.setMemoryLimit(!Settings.disableMemoryLimit)
+        Mobile.setup(
+            SetupOptions().also {
+                it.basePath = Settings.baseDir
+                it.workingDir = Settings.workingDir
+                it.tempDir = Settings.tempDir
+                it.fixAndroidStack = com.hiddify.hiddify.bg.Bugs.fixAndroidStack
+                it.mode=4L
+                it.listen= "127.0.0.1:${Settings.grpcServiceModePort}"
+                it.secret=""
+                it.debug = Settings.debugMode
+            },platformInterface)
+    }
+
+    // Keep the Android foreground service, network listener and blocking TUN
+    // while replacing the background core and its local RPC server.
+    fun rebuildCore(valid: () -> Boolean, phase: (String) -> Unit, start: () -> Unit) {
+        synchronized(coreLock) {
+            if (!valid()) return
+            phase("close")
+            Mobile.close(4L)
+            if (!valid()) return
+            phase("setup")
+            setupCore()
+            if (!valid()) return
+            phase("start")
+            start()
+        }
+    }
+
     private suspend fun startService() {
         try {
             status.postValue(Status.Starting)
@@ -166,23 +199,8 @@ class BoxService(
                 MostRecovery.attach(service)
             }
             DefaultNetworkMonitor.start()
-            Libbox.setMemoryLimit(!Settings.disableMemoryLimit)
-            val newService = try {
-                Mobile.setup(
-                    SetupOptions().also {
-                        it.basePath = Settings.baseDir
-                        it.workingDir = Settings.workingDir
-                        it.tempDir = Settings.tempDir
-                        it.fixAndroidStack = com.hiddify.hiddify.bg.Bugs.fixAndroidStack
-                        it.mode=4L//mode.toLong()
-                        it.listen= "127.0.0.1:${Settings.grpcServiceModePort}"
-                        it.secret=""
-                        it.debug = Settings.debugMode
-                    },platformInterface)
-
-
-//                Libbox.newService(content,platformInterface)
-
+            try {
+                synchronized(coreLock) { setupCore() }
             } catch (e: Exception) {
                 stopAndAlert(Alert.CreateService, e.message)
                 return
@@ -305,14 +323,11 @@ class BoxService(
 //            }
 //            commandServer = null
             Settings.startedByUser = false
+            cleanupStep("core") { synchronized(coreLock) { Mobile.close(4L) } }
             withContext(Dispatchers.Main) {
-                try {
-                    cleanupStep("core") { Mobile.close(4L) }
-                } finally {
-                    status.value = Status.Stopped
-                    service.stopSelf()
-                    cleanupStep("notification-final") { notification.close() }
-                }
+                status.value = Status.Stopped
+                service.stopSelf()
+                cleanupStep("notification-final") { notification.close() }
             }
         }
     }

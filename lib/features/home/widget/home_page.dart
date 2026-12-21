@@ -36,8 +36,10 @@ class HomePage extends HookConsumerWidget {
     final activeProfile = ref.watch(activeProfileProvider);
 
     final status = connection.valueOrNull;
-    final isConnected = status?.isConnected ?? false;
-    final isBusy = status is Connecting || status is Disconnecting || connection.isLoading;
+    final native = Platform.isAndroid ? ref.watch(healthProvider).valueOrNull : null;
+    final active = native?['active'] == true;
+    final isConnected = active || (status?.isConnected ?? false);
+    final isBusy = status is Disconnecting || (!active && (status is Connecting || connection.isLoading));
 
     // Раз в сутки тихо смотрим, не вышла ли новая версия: магазина у нас нет,
     // человек иначе так и останется на старой сборке.
@@ -64,7 +66,7 @@ class HomePage extends HookConsumerWidget {
     }, const []);
 
     final health = Platform.isAndroid && isConnected
-        ? ((ref.watch(healthProvider).valueOrNull?['stage'] as String?) ?? 'checking')
+        ? (native?['guard'] == true ? 'blocked' : (native?['stage'] as String?) ?? 'checking')
         : null;
     final accent = health != null && health != 'ok'
         ? (['blocked', 'failed'].contains(health) ? theme.colorScheme.error : MostPalette.connecting)
@@ -90,16 +92,46 @@ class HomePage extends HookConsumerWidget {
                   _Emblem(accent: accent, active: isConnected && (health == null || health == "ok"), busy: isBusy),
                   const Spacer(),
                   const _ServerCard(),
-                  if (Platform.isAndroid) ...[const Gap(12), const StrictModePanel()],
+                  if (Platform.isAndroid) ...[const Gap(12), StrictModePanel(nativeActive: active)],
+                  if (active && health != 'ok') ...[
+                    const Gap(12),
+                    FilledButton(
+                      onPressed: native?['ready'] != true || native?['stage'] == 'recovering'
+                          ? null
+                          : () async {
+                              try {
+                                await mostChannel.invokeMethod<void>('most_reconnect');
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(
+                                    context,
+                                  ).showSnackBar(const SnackBar(content: Text('Запрошено переподключение')));
+                                }
+                              } catch (_) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(
+                                    context,
+                                  ).showSnackBar(const SnackBar(content: Text('Не удалось переподключиться')));
+                                }
+                              }
+                            },
+                      child: const Text('Переподключить VPN'),
+                    ),
+                  ],
                   const Gap(16),
                   _ActionButton(
                     isConnected: isConnected,
                     isBusy: isBusy,
-                    onPressed: () => ref.read(connectionNotifierProvider.notifier).toggleConnection(),
+                    onPressed: () => active
+                        ? ref.read(connectionNotifierProvider.notifier).stopNativeSession()
+                        : ref.read(connectionNotifierProvider.notifier).toggleConnection(),
                   ),
                   const Gap(12),
                   Text(
-                    isConnected
+                    active && health != 'ok'
+                        ? (native?['ready'] != true
+                              ? 'Проверим связь при появлении сети'
+                              : 'Подробности доступны в диагностике')
+                        : isConnected
                         ? (Platform.isAndroid
                               ? 'Прямые маршруты работают по вашим правилам'
                               : 'Весь трафик идёт через выбранный сервер')

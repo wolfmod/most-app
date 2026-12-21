@@ -15,6 +15,8 @@ import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'dart:convert';
 import 'package:hiddify/features/diagnostics/app_routes.dart';
+import 'package:hiddify/features/diagnostics/diagnostic_report.dart';
+import 'package:hiddify/features/diagnostics/report_page.dart';
 import 'package:hiddify/features/diagnostics/connection_page.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/strict_mode/strict_mode_provider.dart';
@@ -130,6 +132,93 @@ void main() {
     expect(() => AppRoutes.read(AppRoutes('p', {'ru.most.app': 'x'}).encode()), throwsFormatException);
   });
   for (final scale in [1.0, 2.0]) {
+    testWidgets('preview, copy, save and cancel report $scale', (tester) async {
+      tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final now = DateTime.utc(2026, 1, 1, 12);
+      final data = DiagnosticReport(
+        [],
+        {
+          'transport': 'wifi',
+          'active': false,
+          'stage': 'off',
+          'history': [
+            '${now.subtract(const Duration(minutes: 20)).millisecondsSinceEpoch} network wifi',
+            '${now.subtract(const Duration(minutes: 18)).millisecondsSinceEpoch} #1 restart core-4',
+            '${now.subtract(const Duration(minutes: 2)).millisecondsSinceEpoch} #2 start HEALTHY 250ms',
+          ],
+        },
+        now,
+        version: '1.4.1+13',
+        core: '4.1.0',
+      );
+      String? saved, copied;
+      var success = true;
+      final channel = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      channel.setMockMethodCallHandler(mostChannel, (call) async {
+        expect(call.method, 'most_save_report');
+        saved = utf8.decode((call.arguments as Map)['bytes'] as Uint8List);
+        return success;
+      });
+      channel.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied = (call.arguments as Map)['text'] as String;
+        return null;
+      });
+      addTearDown(() {
+        channel.setMockMethodCallHandler(mostChannel, null);
+        channel.setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: const Key('capture'),
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            theme: ThemeData(useMaterial3: true, colorScheme: MostPalette.darkScheme, fontFamily: 'MostTest'),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: ReportPage(report: data),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await capture(tester, 'report-$scale');
+      await tester.tap(find.byType(DropdownButtonFormField<ReportPeriod>));
+      await tester.pumpAndSettle();
+      await capture(tester, 'period-$scale');
+      await tester.tap(find.text('Последний час').last);
+      await tester.pumpAndSettle();
+      Future<void> tap(String text) async {
+        final f = find.text(text);
+        await tester.scrollUntilVisible(f, 150, scrollable: find.byType(Scrollable).last);
+        await tester.pumpAndSettle();
+        await tester.tap(f);
+        await tester.pumpAndSettle();
+      }
+
+      await tap('Посмотреть отчёт');
+      expect(find.textContaining('report'), findsOneWidget);
+      await capture(tester, 'preview-$scale');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tap('Копировать');
+      expect(copied, data.lines(ReportPeriod.hour).join('\n'));
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await tap('Сохранить');
+      expect(saved, copied);
+      expect(find.textContaining('Отчёт сохранён'), findsOneWidget);
+      await capture(tester, 'saved-$scale');
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      success = false;
+      await tap('Сохранить');
+      expect(find.text('Сохранение отменено'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
     testWidgets('status, app assignment and protection $scale', (tester) async {
       tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
       tester.view.devicePixelRatio = 1;
@@ -149,6 +238,7 @@ void main() {
         UncontrolledProviderScope(
           container: c,
           child: MaterialApp(
+            debugShowCheckedModeBanner: false,
             theme: ThemeData(useMaterial3: true, colorScheme: MostPalette.darkScheme, fontFamily: 'MostTest'),
             builder: (context, child) => MediaQuery(
               data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),

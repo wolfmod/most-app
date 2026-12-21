@@ -75,6 +75,9 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
     }
 
     @Volatile private var blocked: ParcelFileDescriptor? = null
+    fun rebuildCore(valid: () -> Boolean, phase: (String) -> Unit, start: () -> Unit) =
+        service.rebuildCore(valid, phase, start)
+
     val guarded get() = blocked != null
     @Synchronized fun blockApplications(): Boolean {
         if (MostRecovery.owner !== this) return false
@@ -227,7 +230,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
         }
 
         synchronized(this) {
-            check(MostRecovery.owner === this)
+            check(MostRecovery.acceptsTun(this))
             val pfd = builder.establish() ?: error("android: the application is not prepared or is revoked")
             val previous = service.fileDescriptor
             service.fileDescriptor = pfd

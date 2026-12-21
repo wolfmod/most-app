@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:gap/gap.dart';
-import 'package:hiddify/core/directories/directories_provider.dart';
+import 'package:hiddify/features/diagnostics/report_page.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/failures.dart';
 import 'package:hiddify/core/widget/adaptive_icon.dart';
@@ -51,22 +51,7 @@ class LogsPage extends HookConsumerWidget with PresLogger {
           },
         ),
       if (Platform.isAndroid)
-        PopupMenuItem(
-          child: const Text('Поделиться диагностикой без секретов'),
-          onTap: () async {
-            try {
-              final directories = ref.read(appDirectoriesProvider).requireValue;
-              final file = await ref.read(mostDiagnosticsProvider).journal.export(directories.tempDir);
-              await UriUtils.tryShareOrLaunchFile(file.uri, fileOrDir: directories.tempDir.uri);
-            } catch (_) {
-              if (context.mounted) {
-                ScaffoldMessenger.of(
-                  context,
-                ).showSnackBar(const SnackBar(content: Text('Не удалось выгрузить диагностику. Повторите попытку.')));
-              }
-            }
-          },
-        ),
+        PopupMenuItem(child: const Text('Отчёт о соединении'), onTap: () => openDiagnosticsReport(context, ref)),
       if (!Platform.isAndroid)
         PopupMenuItem(
           child: Text(t.pages.logs.shareCoreLogs),

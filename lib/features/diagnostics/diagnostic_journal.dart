@@ -47,11 +47,17 @@ class DiagnosticJournal {
         safe[key] = value;
       } else if (const {'app_version', 'core_version'}.contains(key) &&
           value is String &&
-          RegExp(r'^[0-9A-Za-z.+-]{1,40}$').hasMatch(value)) {
+          RegExp(r'^\d{1,5}\.\d{1,5}\.\d{1,5}(?:\+\d{1,9})?$').hasMatch(value)) {
         safe[key] = value;
-      } else if (key == 'failure_type' && value is String && RegExp(r'^[A-Za-z]{1,60}$').hasMatch(value)) {
-        safe[key] = value;
-      } else if (key == 'model' && value is String && RegExp(r'^[A-Za-z0-9 ._-]{1,60}$').hasMatch(value)) {
+      } else if (key == 'failure_type' &&
+          value is String &&
+          const {
+            'SocketException',
+            'TimeoutException',
+            'HandshakeException',
+            'HttpException',
+            'TlsException',
+          }.contains(value)) {
         safe[key] = value;
       }
     }
@@ -79,7 +85,7 @@ class DiagnosticJournal {
     });
   }
 
-  Future<File> export(Directory temporary) async {
+  Future<List<String>> readLines() async {
     await _queue.timeout(const Duration(seconds: 5));
     final lines = <String>[];
     for (final file in [previous, current]) {
@@ -97,6 +103,11 @@ class DiagnosticJournal {
         }
       }
     }
+    return lines;
+  }
+
+  Future<File> export(Directory temporary) async {
+    final lines = await readLines();
     await temporary.create(recursive: true);
     final result = File('${temporary.path}/Most-diagnostics.txt');
     await result.writeAsString(lines.join('\n'), flush: true);
