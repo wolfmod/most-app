@@ -121,17 +121,16 @@ class ConnectionNotifier extends _$ConnectionNotifier with AppLogger {
     }
   }
 
-  final _singleStart = SingleCall();
+  bool _startPending = false;
 
   Future<void> _connect() async {
-    _singleStart.run(
-      () async {
-        await _connectThrottled();
-      },
-      onIgnored: () {
-        loggy.debug("connect called while another connect/disconnect is still running, ignoring");
-      },
-    );
+    if (_startPending) return;
+    _startPending = true;
+    try {
+      await _connectThrottled();
+    } finally {
+      _startPending = false;
+    }
   }
 
   Future<void> _connectThrottled() async {
@@ -176,19 +175,4 @@ Future<bool> serviceRunning(Ref ref) async {
   return await ref
       .watch(connectionNotifierProvider.selectAsync((data) => data.isConnected))
       .onError((error, stackTrace) => false);
-}
-
-class SingleCall {
-  bool _running = false;
-
-  Future<T> run<T>(Future<T> Function() task, {required T onIgnored}) async {
-    if (_running) return onIgnored;
-
-    _running = true;
-    try {
-      return await task();
-    } finally {
-      _running = false;
-    }
-  }
 }

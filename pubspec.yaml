@@ -1,7 +1,7 @@
 ﻿name: hiddify
 description: Most вЂ” РєР»РёРµРЅС‚ РґР»СЏ РїРѕРґРєР»СЋС‡РµРЅРёСЏ Рє РЅР°С€РёРј СЃРµСЂРІРµСЂР°Рј.
 publish_to: "none"
-version: 1.4.2+14
+version: 1.4.3+15
 
 environment:
   sdk: ^3.10.4

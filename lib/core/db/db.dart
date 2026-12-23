@@ -56,7 +56,13 @@ class Db extends _$Db with InfraLogger {
         },
         from4To5: (m, schema) async {
           await m.deleteTable('geo_asset_entries');
-          await m.renameColumn(schema.profileEntries, 'test_url', schema.profileEntries.profileOverride);
+          if (!await _columnExists('profile_entries', 'profile_override')) {
+            if (await _columnExists('profile_entries', 'test_url')) {
+              await m.renameColumn(schema.profileEntries, 'test_url', schema.profileEntries.profileOverride);
+            } else {
+              await m.addColumn(schema.profileEntries, schema.profileEntries.profileOverride);
+            }
+          }
 
           final userOverrideExists = await _columnExists(
             schema.profileEntries.actualTableName,
@@ -77,6 +83,28 @@ class Db extends _$Db with InfraLogger {
           await m.createTable(schema.appProxyEntries);
         },
       ),
+      // Some upgraded installations report v5 but still lack optional columns.
+      // Drift can read those rows as null, then fail on the first UPDATE.
+      beforeOpen: (details) async {
+        if (details.versionNow != 5 || details.wasCreated) return;
+        await transaction(() async {
+          final rows = await customSelect('PRAGMA table_info(profile_entries)').get();
+          final columns = rows.map((row) => row.read<String>('name').toLowerCase()).toSet();
+          final migrator = Migrator(this);
+          for (final column in [
+            profileEntries.profileOverride,
+            profileEntries.userOverride,
+            profileEntries.populatedHeaders,
+          ]) {
+            if (!columns.contains(column.name)) {
+              await migrator.addColumn(profileEntries, column);
+            }
+          }
+          if (!await _columnExists('app_proxy_entries', 'pkg_name')) {
+            await migrator.createTable(appProxyEntries);
+          }
+        });
+      },
     );
   }
 

@@ -64,7 +64,7 @@ jobs:
         run: |
           dart run test/strict_server_policy_check.dart
           dart run test/diagnostic_journal_check.dart
-          flutter test --no-pub test/most_recovery_test.dart test/strict_mode_panel_test.dart
+          flutter test --no-pub test/most_recovery_test.dart test/strict_mode_panel_test.dart test/most_controls_test.dart test/most_profile_repair_test.dart test/drift/db/migration_test.dart
 
       - name: Ключ подписи
         env:

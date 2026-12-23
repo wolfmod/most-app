@@ -8,8 +8,9 @@ import 'package:hiddify/features/strict_mode/strict_server_policy.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 class StrictModePanel extends ConsumerStatefulWidget {
-  const StrictModePanel({this.nativeActive = false, super.key});
+  const StrictModePanel({this.nativeActive = false, this.commandPending = false, super.key});
   final bool nativeActive;
+  final bool commandPending;
   @override
   ConsumerState<StrictModePanel> createState() => _StrictModePanelState();
 }
@@ -18,7 +19,7 @@ class _StrictModePanelState extends ConsumerState<StrictModePanel> {
   bool saving = false;
 
   Future<void> update(bool enabled, {StrictServerChoice? choice}) async {
-    if (saving || widget.nativeActive) return;
+    if (saving || widget.nativeActive || widget.commandPending) return;
     setState(() => saving = true);
     try {
       final old = ref.read(strictModeProvider);
@@ -94,7 +95,7 @@ class _StrictModePanelState extends ConsumerState<StrictModePanel> {
     final profile = ref.watch(activeProfileProvider).valueOrNull;
     final choices = ref.watch(strictServerCatalogProvider);
     final connection = ref.watch(connectionNotifierProvider).valueOrNull;
-    final busy = saving || ref.watch(strictModeOperationBusyProvider);
+    final busy = saving || widget.commandPending || ref.watch(strictModeOperationBusyProvider);
     final canEdit = !widget.nativeActive && connection is Disconnected && !busy;
     final available =
         profile != null &&

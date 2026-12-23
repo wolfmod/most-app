@@ -1,6 +1,4 @@
-import 'dart:io';
-import 'package:hiddify/features/diagnostics/connection_page.dart';
-
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
@@ -12,12 +10,24 @@ import 'package:hiddify/core/theme/most_palette.dart';
 import 'package:hiddify/features/app_update/data/self_update_service.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/diagnostics/connection_page.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/active/active_proxy_notifier.dart';
 import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
 import 'package:hiddify/features/strict_mode/strict_mode_panel.dart';
 import 'package:hiddify/gen/assets.gen.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+
+bool get _android => defaultTargetPlatform == TargetPlatform.android;
+
+enum _PendingAction {
+  connect('Подключаем…'),
+  disconnect('Отключаем…'),
+  reconnect('Переподключаем…');
+
+  const _PendingAction(this.label);
+  final String label;
+}
 
 /// Главный экран.
 ///
@@ -36,10 +46,58 @@ class HomePage extends HookConsumerWidget {
     final activeProfile = ref.watch(activeProfileProvider);
 
     final status = connection.valueOrNull;
-    final native = Platform.isAndroid ? ref.watch(healthProvider).valueOrNull : null;
+    final native = _android ? ref.watch(healthProvider).valueOrNull : null;
     final active = native?['active'] == true;
     final isConnected = active || (status?.isConnected ?? false);
-    final isBusy = status is Disconnecting || (!active && (status is Connecting || connection.isLoading));
+    final pending = useState<_PendingAction?>(null);
+    final action =
+        pending.value ??
+        (status is Disconnecting
+            ? _PendingAction.disconnect
+            : !active && status is Connecting
+            ? _PendingAction.connect
+            : null);
+    final isBusy = action != null || (!active && connection.isLoading);
+
+    Future<void> submit(_PendingAction request) async {
+      // Guard immediately, including taps arriving before the next frame.
+      if (pending.value != null || isBusy) return;
+      pending.value = request;
+      try {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!context.mounted) return;
+        final notifier = ref.read(connectionNotifierProvider.notifier);
+        if (request == _PendingAction.reconnect) {
+          await mostChannel.invokeMethod<void>('most_reconnect');
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Запрошено переподключение')));
+          }
+        } else {
+          // A service event can arrive between the tap and the first frame.
+          // Never turn a requested stop into a start, or vice versa.
+          final now = ref.read(connectionNotifierProvider).valueOrNull;
+          final running = _android && ref.read(healthProvider).valueOrNull?['active'] == true;
+          if (request == _PendingAction.disconnect) {
+            if (running || active) {
+              await notifier.stopNativeSession();
+            } else if (now is Connected) {
+              await notifier.toggleConnection();
+            }
+          } else if (!running && (now == null || now is Disconnected)) {
+            await notifier.toggleConnection();
+          }
+        }
+      } on Exception {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Не удалось выполнить команду VPN')));
+        }
+      } finally {
+        if (context.mounted) {
+          if (_android) ref.invalidate(healthProvider);
+          pending.value = null;
+        }
+      }
+    }
 
     // Раз в сутки тихо смотрим, не вышла ли новая версия: магазина у нас нет,
     // человек иначе так и останется на старой сборке.
@@ -65,15 +123,15 @@ class HomePage extends HookConsumerWidget {
       return null;
     }, const []);
 
-    final health = Platform.isAndroid && isConnected
+    final health = _android && isConnected
         ? (native?['guard'] == true ? 'blocked' : (native?['stage'] as String?) ?? 'checking')
         : null;
-    final accent = health != null && health != 'ok'
+    final accent = isBusy
+        ? MostPalette.connecting
+        : health != null && health != 'ok'
         ? (['blocked', 'failed'].contains(health) ? theme.colorScheme.error : MostPalette.connecting)
         : isConnected
         ? MostPalette.connected
-        : isBusy
-        ? MostPalette.connecting
         : theme.colorScheme.onSurfaceVariant;
 
     return Scaffold(
@@ -87,33 +145,21 @@ class HomePage extends HookConsumerWidget {
                 children: [
                   _TopBar(profileName: activeProfile.valueOrNull?.name),
                   const Gap(12),
-                  _StatusHeadline(health: health, isConnected: isConnected, isBusy: isBusy, accent: accent),
+                  _StatusHeadline(health: health, isConnected: isConnected, action: action, accent: accent),
                   const Spacer(),
                   _Emblem(accent: accent, active: isConnected && (health == null || health == "ok"), busy: isBusy),
                   const Spacer(),
                   const _ServerCard(),
-                  if (Platform.isAndroid) ...[const Gap(12), StrictModePanel(nativeActive: active)],
+                  if (_android) ...[
+                    const Gap(12),
+                    StrictModePanel(nativeActive: active, commandPending: action != null),
+                  ],
                   if (active && health != 'ok') ...[
                     const Gap(12),
                     FilledButton(
-                      onPressed: native?['ready'] != true || native?['stage'] == 'recovering'
+                      onPressed: isBusy || native?['ready'] != true || native?['stage'] == 'recovering'
                           ? null
-                          : () async {
-                              try {
-                                await mostChannel.invokeMethod<void>('most_reconnect');
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(
-                                    context,
-                                  ).showSnackBar(const SnackBar(content: Text('Запрошено переподключение')));
-                                }
-                              } catch (_) {
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(
-                                    context,
-                                  ).showSnackBar(const SnackBar(content: Text('Не удалось переподключиться')));
-                                }
-                              }
-                            },
+                          : () => submit(_PendingAction.reconnect),
                       child: const Text('Переподключить VPN'),
                     ),
                   ],
@@ -121,18 +167,19 @@ class HomePage extends HookConsumerWidget {
                   _ActionButton(
                     isConnected: isConnected,
                     isBusy: isBusy,
-                    onPressed: () => active
-                        ? ref.read(connectionNotifierProvider.notifier).stopNativeSession()
-                        : ref.read(connectionNotifierProvider.notifier).toggleConnection(),
+                    action: action,
+                    onPressed: () => submit(isConnected ? _PendingAction.disconnect : _PendingAction.connect),
                   ),
                   const Gap(12),
                   Text(
-                    active && health != 'ok'
+                    action != null
+                        ? 'Команда принята. Дождитесь завершения.'
+                        : active && health != 'ok'
                         ? (native?['ready'] != true
                               ? 'Проверим связь при появлении сети'
                               : 'Подробности доступны в диагностике')
                         : isConnected
-                        ? (Platform.isAndroid
+                        ? (_android
                               ? 'Прямые маршруты работают по вашим правилам'
                               : 'Весь трафик идёт через выбранный сервер')
                         : 'Нажмите, чтобы включить защищённое соединение',
@@ -143,7 +190,7 @@ class HomePage extends HookConsumerWidget {
                   Semantics(label: t.pages.home.quickSettings, child: const SizedBox.shrink()),
                 ],
               );
-              if (!Platform.isAndroid) return content;
+              if (!_android) return content;
               return SingleChildScrollView(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(minHeight: constraints.maxHeight),
@@ -179,7 +226,7 @@ class _TopBar extends ConsumerWidget {
             style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, letterSpacing: .2),
           ),
         ),
-        if (Platform.isAndroid)
+        if (_android)
           IconButton(
             tooltip: 'Связь и маршруты',
             icon: const Icon(Icons.monitor_heart_outlined),
@@ -215,23 +262,23 @@ class _TopBar extends ConsumerWidget {
 
 class _StatusHeadline extends StatelessWidget {
   final String? health;
-  const _StatusHeadline({required this.health, required this.isConnected, required this.isBusy, required this.accent});
+  const _StatusHeadline({required this.health, required this.isConnected, required this.action, required this.accent});
 
   final bool isConnected;
-  final bool isBusy;
+  final _PendingAction? action;
   final Color accent;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
-    final title = health != null
-        ? (stageNames[health] ?? 'Проверка связи…')
-        : isBusy
-        ? 'Подключаемся…'
-        : isConnected
-        ? (Platform.isAndroid ? 'VPN включён' : 'Соединение защищено')
-        : 'Защита выключена';
+    final title =
+        action?.label ??
+        (health != null
+            ? (stageNames[health] ?? 'Проверка связи…')
+            : isConnected
+            ? (_android ? 'VPN включён' : 'Соединение защищено')
+            : 'Защита выключена');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -245,11 +292,13 @@ class _StatusHeadline extends StatelessWidget {
             ),
             const Gap(8),
             Text(
-              health != null && health != 'ok'
+              action != null
+                  ? (action == _PendingAction.disconnect ? 'ОТКЛЮЧЕНИЕ' : 'ПОДКЛЮЧЕНИЕ')
+                  : health != null && health != 'ok'
                   ? 'КОНТРОЛЬ СВЯЗИ'
                   : isConnected
                   ? 'ПОДКЛЮЧЕНО'
-                  : (isBusy ? 'ПОДКЛЮЧЕНИЕ' : 'ОТКЛЮЧЕНО'),
+                  : 'ОТКЛЮЧЕНО',
               style: theme.textTheme.labelSmall?.copyWith(
                 color: accent,
                 fontWeight: FontWeight.w700,
@@ -390,10 +439,11 @@ class _ServerCard extends ConsumerWidget {
 /// Основное действие. Широкая кнопка внизу — попадать по ней одной рукой
 /// удобнее, чем по круглой в середине экрана.
 class _ActionButton extends StatelessWidget {
-  const _ActionButton({required this.isConnected, required this.isBusy, required this.onPressed});
+  const _ActionButton({required this.isConnected, required this.isBusy, required this.action, required this.onPressed});
 
   final bool isConnected;
   final bool isBusy;
+  final _PendingAction? action;
   final Future<void> Function() onPressed;
 
   @override
@@ -405,13 +455,31 @@ class _ActionButton extends StatelessWidget {
       child: FilledButton(
         onPressed: isBusy ? null : () => onPressed(),
         style: FilledButton.styleFrom(
+          disabledBackgroundColor: theme.colorScheme.primaryContainer,
+          disabledForegroundColor: theme.colorScheme.onPrimaryContainer,
           backgroundColor: isConnected ? theme.colorScheme.surfaceContainerHighest : theme.colorScheme.primary,
           foregroundColor: isConnected ? theme.colorScheme.onSurface : theme.colorScheme.onPrimary,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
           textStyle: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
         ),
         child: isBusy
-            ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.4))
+            ? Semantics(
+                liveRegion: true,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox(
+                      width: 21,
+                      height: 21,
+                      child: CircularProgressIndicator(strokeWidth: 2.4, color: theme.colorScheme.onPrimaryContainer),
+                    ),
+                    const Gap(10),
+                    Flexible(
+                      child: FittedBox(fit: BoxFit.scaleDown, child: Text(action?.label ?? 'Проверяем…')),
+                    ),
+                  ],
+                ),
+              )
             : Text(isConnected ? 'Отключить' : 'Подключить'),
       ),
     );
