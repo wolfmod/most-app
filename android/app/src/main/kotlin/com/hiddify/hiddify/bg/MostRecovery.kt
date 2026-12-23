@@ -61,13 +61,47 @@ object MostRecovery {
     }
     @Volatile private var picker=RoutePicker()
     @Volatile private var startupFault=false
+    @Volatile private var cachePending=false
+    @Volatile private var cacheBlocked=false
+    private var cacheTried=false
+    @Volatile private var closing=false
+    fun closingCore(value:Boolean) { closing=value }
+
+    @Synchronized fun repairStopped():String {
+        if(owner!=null || Settings.startedByUser || closing) return "busy"
+        val result=CoreCache.isolate(File(Settings.workingDir))
+        record("cache $result")
+        return result
+    }
+    @Synchronized private fun cachePanic(vpn:VPNService) {
+        if(!acceptsTun(vpn) || cacheBlocked) return
+        if(cacheTried) {
+            cacheBlocked=true
+            errorCode="cache repeated"
+        } else {
+            cachePending=true
+            errorCode="cache detected"
+        }
+        record(errorCode)
+    }
+    @Synchronized private fun repairClosed(vpn:VPNService) {
+        if(!cachePending) return
+        check(acceptsTun(vpn) && vpn.guarded && !cacheTried)
+        cacheTried=true
+        cachePending=false
+        val result=CoreCache.isolate(File(Settings.workingDir),sessionStart)
+        errorCode="cache $result"
+        record(errorCode)
+        cacheBlocked=result!="isolated" && result!="missing"
+        check(!cacheBlocked)
+    }
     suspend fun preflight(vpn:VPNService, path:String) {
         if (!acceptsTun(vpn)) return
         val count=picker.prepare(vpn,path) ?: return
         if (acceptsTun(vpn)) record("preflight $count")
     }
     // A failed startup may never reach openTun and activate the watchdog.
-    fun startupFailure(path:String,code:Int): Boolean {
+    fun startupFailure(path:String,code:Int,damaged:Boolean=false): Boolean {
         val vpn=owner ?: return false
         if (!acceptsTun(vpn) || path != prefs.getString("path",null)) return false
         record("#0 start rpc-"+code.coerceIn(0,99))
@@ -76,6 +110,7 @@ object MostRecovery {
             if(!acceptsTun(vpn) || !vpn.blockApplications()) return false
             synchronized(this) {
                 if(!acceptsTun(vpn)) return false
+                if(damaged) cachePanic(vpn)
                 epoch++; live=true; stage="blocked"; startupFault=true
                 events.trySend("retry")
             }
@@ -126,14 +161,16 @@ object MostRecovery {
     fun resumeSaved() {
         val req=request()
         try {
-            check(GrpcClientProvider.recoveryClient().Start().executeBlocking(req).core_state==CoreStates.STARTED)
+            val response=GrpcClientProvider.recoveryClient().Start().executeBlocking(req)
+            if(response.core_state!=CoreStates.STARTED) throw CoreFailure(response.message_type.value,CoreCache.damaged(response.message))
         } catch(e:Exception) {
             record("#0 start "+reason(e))
-            if(!startupFailure(req.config_path,(e as? com.squareup.wire.GrpcException)?.grpcStatus?.code ?: 2)) throw e
+            if(!startupFailure(req.config_path,(e as? com.squareup.wire.GrpcException)?.grpcStatus?.code ?: 2,damaged(e))) throw e
         }
     }
     @Synchronized fun attach(service:VPNService) {
         worker?.cancel()
+        cachePending=false; cacheTried=false; cacheBlocked=false
         sessionStart=System.currentTimeMillis()
         errorCode=""; stopping=false; startupFault=false; picker=RoutePicker()
         owner=service; epoch++; live=false; manual=false; linkId=null
@@ -160,7 +197,7 @@ object MostRecovery {
         if(owner==null || link?.identity()==linkId) return
         linkId=link?.identity(); epoch++; lastChange=System.currentTimeMillis()
         record("network "+(link?.kind?:"none"))
-        if(live) {
+        if(live && !cacheBlocked) {
             stage=if(link?.ready==true) "checking" else "waiting"
             events.trySend("link")
         }
@@ -204,7 +241,12 @@ object MostRecovery {
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .callTimeout(seconds,TimeUnit.SECONDS).build()
 
-    private class CoreFailure(val code:Int): Exception()
+    private class CoreFailure(val code:Int,val damaged:Boolean): Exception()
+    private fun damaged(e:Exception) = when(e) {
+        is CoreFailure -> e.damaged
+        is com.squareup.wire.GrpcException -> CoreCache.damaged(e.grpcMessage)
+        else -> false
+    }
     private fun reason(e:Exception) = when (e) {
         is CoreFailure -> "core-" + e.code
         is com.squareup.wire.GrpcException -> {
@@ -287,6 +329,12 @@ object MostRecovery {
             val event=withTimeoutOrNull(wait) { queue.receiveCatching().getOrNull() }?:"timer"
             wait=if(Application.powerManager.isInteractive) 45000L else 180000L
             if(!live || owner!==vpn || stopping) continue
+            if(cacheBlocked) {
+                if(!manual) continue
+                // Explicit reconnect may retry the core, never rotate twice in a session.
+                cacheBlocked=false
+                rebuild=true
+            }
             if(event=="wake" && now()-lastStep<12000 && stage=="ok") continue
             if(event=="link") {
                 policy.transition()
@@ -312,7 +360,7 @@ object MostRecovery {
             if(epoch!=generation || owner!==vpn) continue
             if(policy.failures==0 && event!="retry") { sequence=now();attempt++ }
             val recovering=policy.failures>0
-            val startingOver=startupFault
+            val startingOver=startupFault || cachePending
             val forced=manual || (startingOver && link.validated)
             if(forced) startupFault=false
             if(startingOver) rebuild=true
@@ -400,8 +448,13 @@ object MostRecovery {
                     fun failure(e:Exception) {
                         if(owner!==vpn || !live) return
                         vpn.blockApplications()
-                        errorCode=phase+" "+reason(e)
-                        record("#$attempt "+errorCode)
+                        if((phase=="start" || phase=="restart") && damaged(e)) {
+                            cachePanic(vpn)
+                            if(cachePending) queue.trySend("retry")
+                        } else if(!cacheBlocked) {
+                            errorCode=phase+" "+reason(e)
+                            record("#$attempt "+errorCode)
+                        }
                         stage=if(vpn.guarded) "blocked" else "failed"
                         warn(vpn)
                     }
@@ -417,7 +470,7 @@ object MostRecovery {
                             try {
                                 phase="restart"
                                 val response=GrpcClientProvider.recoveryClient().Restart().executeBlocking(req)
-                                if(response.core_state!=CoreStates.STARTED) throw CoreFailure(response.message_type.value)
+                                if(response.core_state!=CoreStates.STARTED) throw CoreFailure(response.message_type.value,CoreCache.damaged(response.message))
                                 phase="tun"
                                 check(!vpn.guarded)
                             } catch(e:Exception) {
@@ -427,7 +480,7 @@ object MostRecovery {
                         }
                         if(!valid()) continue
                         if(cold) {
-                            if(!vpn.guarded) continue
+                            if(!vpn.guarded || cacheBlocked) continue
                             stage="recovering"
                             record("#$attempt rebuild")
                             coldFailures++
@@ -436,13 +489,16 @@ object MostRecovery {
                                 vpn.resetSession(::valid)
                                 if(!valid()) continue
                             }
-                            vpn.rebuildCore(::valid, { phase=it }) {
+                            vpn.rebuildCore(::valid, {
+                                phase=it
+                                if(it=="setup" && valid()) repairClosed(vpn)
+                            }) {
                                 phase="profile"
                                 val checked=request()
                                 if(valid()) {
                                     phase="start"
                                     val response=GrpcClientProvider.recoveryClient().Start().executeBlocking(checked)
-                                    if(response.core_state!=CoreStates.STARTED) throw CoreFailure(response.message_type.value)
+                                    if(response.core_state!=CoreStates.STARTED) throw CoreFailure(response.message_type.value,CoreCache.damaged(response.message))
                                     phase="tun"
                                     check(!vpn.guarded)
                                 }

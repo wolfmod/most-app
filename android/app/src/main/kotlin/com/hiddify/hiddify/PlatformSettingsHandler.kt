@@ -152,9 +152,13 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                     call.argument<Int>("port")!!,call.argument<Boolean>("mapped")!!)
                 null
             }
+            "most_repair_cache" -> GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                result.reply { MostRecovery.repairStopped() }
+            }
             "most_start_fault" -> GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 result.reply {
-                    MostRecovery.startupFailure(call.argument<String>("path")!!,call.argument<Int>("code")!!)
+                    MostRecovery.startupFailure(call.argument<String>("path")!!,call.argument<Int>("code")!!,
+                        call.argument<Boolean>("cache") == true)
                 }
             }
             "most_status" -> result.reply { MostRecovery.snapshot() }

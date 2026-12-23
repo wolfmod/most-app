@@ -331,6 +331,7 @@ class BoxService(
 
     private fun stopService() {
         if (status.value == Status.Stopped || status.value == Status.Stopping) return
+        MostRecovery.closingCore(true)
         Settings.startedByUser = false
         if (service is VPNService) { MostRecovery.stop(service); service.releaseGuard() }
         status.value = Status.Stopping
@@ -366,6 +367,7 @@ class BoxService(
 //            commandServer = null
             Settings.startedByUser = false
             cleanupStep("core") { synchronized(coreLock) { Mobile.close(4L) } }
+            MostRecovery.closingCore(false)
             withContext(Dispatchers.Main) {
                 status.value = Status.Stopped
                 service.stopSelf()

@@ -15,6 +15,7 @@ import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'dart:convert';
 import 'package:hiddify/features/diagnostics/app_routes.dart';
+import 'package:hiddify/hiddifycore/hiddify_core_service.dart';
 import 'package:hiddify/features/diagnostics/diagnostic_report.dart';
 import 'package:hiddify/features/diagnostics/report_page.dart';
 import 'package:hiddify/features/diagnostics/connection_page.dart';
@@ -66,7 +67,7 @@ void main() {
   const profile =
       '{"outbounds":[{"type":"vless","tag":"NL 1","server":"192.0.2.1","server_port":443},{"type":"vless","tag":"KZ 1","server":"192.0.2.2","server_port":443}]}';
   final servers = StrictServerPolicy.catalog(profile);
-  Future<ProviderContainer> setup({bool blocked = false}) async {
+  Future<ProviderContainer> setup({bool blocked = false, bool off = false}) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final container = ProviderContainer(
@@ -77,7 +78,8 @@ void main() {
         strictServerCatalogProvider.overrideWith((ref) async => servers),
         healthProvider.overrideWith(
           (ref) => Stream.value({
-            'stage': blocked ? 'blocked' : 'ok',
+            'stage': off ? 'off' : blocked ? 'blocked' : 'ok',
+            if (off) 'active': false,
             if (blocked) ...{'guard': true, 'active': true, 'error': 'start port-busy'},
             'validated': true,
             'transport': 'wifi',
@@ -132,18 +134,27 @@ void main() {
     expect(() => AppRoutes.read('invalid'), throwsFormatException);
     expect(() => AppRoutes.read(AppRoutes('p', {'ru.most.app': 'x'}).encode()), throwsFormatException);
   });
+  test('cache repair requires a matching panic and both storage frames', () {
+    const failure = 'startmobile panic: invalid page type: 4: 10\nbbolt.(*Cursor).search\ncachefile.LoadBinary';
+    expect(HiddifyCoreService.cachePanic(failure), isTrue);
+    expect(HiddifyCoreService.cachePanic(failure.replaceAll(' ', '%20')), isTrue);
+    for (final error in [null, 'rpc-2', 'timeout', 'invalid page type', failure.split('cachefile').first]) {
+      expect(HiddifyCoreService.cachePanic(error), isFalse);
+    }
+  });
   test('recovery reports include classified startup and failover events only', () {
     final now = DateTime.utc(2026, 1, 1, 12);
     final history = [
       'preflight 5', '#1 route switch', '#1 route confirmed', '#2 route exhausted',
       '#2 start rpc-14', '#2 selector timeout', '#2 service reset', '#3 start rules',
-      '#3 start rpc-14 personal', '#3 route switch personal', 'preflight 12',
+      'cache detected', 'cache isolated', 'cache failed', 'cache repeated', 'cache missing',
+      'cache failed personal', '#3 start rpc-14 personal', '#3 route switch personal', 'preflight 12',
     ];
     final report = DiagnosticReport(
       [jsonEncode({'time': now.toIso8601String(), 'event': 'result', 'failure_type': 'InvalidConfig'})],
       {'history': [for (final e in history) '${now.millisecondsSinceEpoch} $e']}, now,
     ).lines(ReportPeriod.all).join('\n');
-    for (final e in history.take(8)) {
+    for (final e in history.take(13)) {
       expect(report, contains(e));
     }
     expect(report, contains('InvalidConfig'));
@@ -261,6 +272,60 @@ void main() {
       expect(find.textContaining('локальный порт занят'), findsOneWidget);
       expect(find.text('VPN включён'), findsNothing);
       await capture(tester, 'blocked-$scale');
+      await tester.tap(find.byIcon(Icons.shield_outlined));
+      await tester.pumpAndSettle();
+      expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Восстановить работу VPN')).onPressed, isNull);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('manual cache repair, cancellation and result $scale', (tester) async {
+      tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = await setup(off: true);
+      var repairs = 0;
+      final channel = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      channel.setMockMethodCallHandler(mostChannel, (call) async {
+        expect(call.method, 'most_repair_cache');
+        expect(call.arguments, isNull);
+        repairs++;
+        return 'isolated';
+      });
+      addTearDown(() => channel.setMockMethodCallHandler(mostChannel, null));
+      await tester.pumpWidget(RepaintBoundary(
+        key: const Key('capture'),
+        child: UncontrolledProviderScope(
+          container: c,
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            theme: ThemeData(useMaterial3: true, colorScheme: MostPalette.darkScheme, fontFamily: 'MostTest'),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: const ConnectionPage(server: 'Автовыбор'),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.shield_outlined));
+      await tester.pumpAndSettle();
+      final repair = find.text('Восстановить работу VPN');
+      expect(repair, findsOneWidget);
+      await tester.pumpAndSettle();
+      await capture(tester, 'repair-$scale');
+      for (final choice in ['Отмена', 'Сбросить']) {
+        expect(repairs, 0);
+        await tester.tap(repair);
+        await tester.pumpAndSettle();
+        await capture(tester, 'confirm-$scale');
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+      }
+      expect(repairs, 1);
+      expect(find.textContaining('Старый кэш сохранён'), findsOneWidget);
+      await capture(tester, 'result-$scale');
       expect(tester.takeException(), isNull);
     });
 

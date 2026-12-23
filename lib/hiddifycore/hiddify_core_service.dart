@@ -137,11 +137,23 @@ class HiddifyCoreService with InfraLogger {
 
   bool recoveringStart = false;
 
-  Future<bool> _recoverStartup(String path, int code) async {
+  // Status is sent before the RPC finishes. A long panic can lose its
+  // gRPC trailers, so keep only the classification for this start.
+  bool _cachePanicSeen = false;
+  static bool cachePanic(String? message) {
+    final text = (message ?? '').toLowerCase().replaceAll('%20', ' ');
+    return text.contains('panic: invalid page type:') && text.contains('bbolt') && text.contains('cachefile');
+  }
+
+  Future<bool> _recoverStartup(String path, int code, String? message) async {
     if (!Platform.isAndroid) return false;
     try {
       final retry = await const MethodChannel('com.hiddify.app/platform')
-          .invokeMethod<bool>('most_start_fault', {'path': path, 'code': code});
+          .invokeMethod<bool>('most_start_fault', {
+            'path': path,
+            'code': code,
+            'cache': _cachePanicSeen || cachePanic(message),
+          });
       if (retry == true) {
         recoveringStart = true;
         statusController.add(currentState = const CoreStatus.starting());
@@ -178,6 +190,7 @@ class HiddifyCoreService with InfraLogger {
       // final content = await File(path).readAsString();
       // loggy.debug("starting with content: $content");
       try {
+        _cachePanicSeen = false;
         final res = await core.bgClient.start(
           StartRequest(
             configPath: path,
@@ -191,7 +204,7 @@ class HiddifyCoreService with InfraLogger {
         ref.read(coreRestartSignalProvider.notifier).restart();
         if (res.messageType != MessageType.ALREADY_STARTED && res.messageType != MessageType.EMPTY) {
           if (const {2, 3, 4, 5, 8, 9, 10}.contains(res.messageType.value) &&
-              !res.message.toLowerCase().contains('denied') && await _recoverStartup(path, 2)) {
+              !res.message.toLowerCase().contains('denied') && await _recoverStartup(path, 2, res.message)) {
             return right(unit);
           }
           final alert = res.message.contains("denied") ? CoreAlert.requestVPNPermission : CoreAlert.startFailed;
@@ -208,7 +221,7 @@ class HiddifyCoreService with InfraLogger {
           );
         }
       } on GrpcError catch (e) {
-        if (!(e.message ?? '').toLowerCase().contains('denied') && await _recoverStartup(path, e.code)) {
+        if (!(e.message ?? '').toLowerCase().contains('denied') && await _recoverStartup(path, e.code, e.message)) {
           return right(unit);
         }
         loggy.error("failed to start bg core: ${e.code}");
@@ -262,6 +275,7 @@ class HiddifyCoreService with InfraLogger {
       loggy.debug("restarting");
       // if (!await core.restart(path, name)) {
       try {
+        _cachePanicSeen = false;
         final res = await core.bgClient.restart(
           StartRequest(
             configPath: path,
@@ -271,9 +285,19 @@ class HiddifyCoreService with InfraLogger {
             delayStart: true,
           ),
         );
-        if (res.messageType != MessageType.EMPTY) return left("${res.messageType} ${res.message}");
+        if (res.messageType != MessageType.EMPTY) {
+          if (Platform.isAndroid && (_cachePanicSeen || cachePanic(res.message))) {
+            if (await _recoverStartup(path, 2, res.message)) return right(unit);
+            return left("Ошибка кэша VPN");
+          }
+          return left("${res.messageType} ${res.message}");
+        }
       } on GrpcError catch (e) {
-        loggy.error("failed to restart bg core: $e");
+        if (Platform.isAndroid && (_cachePanicSeen || cachePanic(e.message))) {
+          if (await _recoverStartup(path, e.code, e.message)) return right(unit);
+          return left("Ошибка кэша VPN");
+        }
+        loggy.error("failed to restart bg core: ${e.code}");
         if (e.code == StatusCode.unknown && !(e.message?.contains("HTTP/2 error") ?? false)) {
           return left("${e.message}");
         }
@@ -499,6 +523,9 @@ class HiddifyCoreService with InfraLogger {
             sink.close();
           }))
           .map((event) {
+            if (Platform.isAndroid && key == "bg" && event.coreState == CoreStates.STOPPED && cachePanic(event.message)) {
+              _cachePanicSeen = true;
+            }
             currentState = CoreStatus.fromCoreInfo(event);
             statusController.add(currentState);
             return currentState;

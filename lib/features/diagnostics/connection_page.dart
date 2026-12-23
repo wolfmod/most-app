@@ -92,6 +92,31 @@ class _Page extends ConsumerState<ConnectionPage> {
     try {
       if (command == 'export') {
         await openDiagnosticsReport(context, ref);
+      } else if (command == 'repair_cache') {
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (c) => AlertDialog(
+            scrollable: true,
+            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+            title: const Text('Сбросить кэш?'),
+            content: const Text(
+              'Старый кэш сохраним отдельно. Выбор сервера и история проверок могут сброситься. '
+              'Подписки и настройки сохранятся.',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Отмена')),
+              FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Сбросить')),
+            ],
+          ),
+        );
+        if (ok != true || !mounted) return;
+        final result = await mostChannel.invokeMethod<String>('most_repair_cache');
+        note(switch (result) {
+          'isolated' => 'Старый кэш сохранён отдельно. Включите VPN на главном экране.',
+          'missing' => 'Кэша пока нет. Включите VPN на главном экране.',
+          'busy' => 'Дождитесь отключения VPN.',
+          _ => 'Не удалось изолировать кэш. Сохраните отчёт о соединении.',
+        });
       } else if (command == 'speed') {
         final ok = await showDialog<bool>(
           context: context,
@@ -187,7 +212,9 @@ class _Page extends ConsumerState<ConnectionPage> {
   Widget build(BuildContext context) {
     final d = ref.watch(healthProvider).valueOrNull ?? {};
     final status = d['stage'] as String? ?? 'unknown';
-    final connected = ref.watch(connectionNotifierProvider).valueOrNull is Connected;
+    final connection = ref.watch(connectionNotifierProvider).valueOrNull;
+    final connected = connection is Connected;
+    final canRepair = connection is Disconnected && d['active'] == false && status == 'off';
     final freq = d['frequency'] as int?;
     final wifi = d['transport'] == 'wifi';
     final records = (d['history'] as List? ?? const []).whereType<String>().toList().reversed;
@@ -306,6 +333,17 @@ class _Page extends ConsumerState<ConnectionPage> {
                       ),
                     ]),
                   ] else ...[
+                    box('Если VPN не запускается', [
+                      Text(canRepair
+                          ? 'Можно сбросить кэш последнего запуска. Подписки и настройки сохранятся.'
+                          : 'Для восстановления кэша сначала отключите VPN.'),
+                      const SizedBox(height: 8),
+                      OutlinedButton(
+                        style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+                        onPressed: busy || !canRepair ? null : () => action('repair_cache'),
+                        child: const Text('Восстановить работу VPN', textAlign: TextAlign.center),
+                      ),
+                    ]),
                     box('Защита при обрыве', [
                       line('Постоянная VPN', _yes(d['always'])),
                       line('Блокировка Android', _yes(d['lockdown'])),
@@ -358,6 +396,11 @@ class _Page extends ConsumerState<ConnectionPage> {
 String _describe(String original) {
   var item = original;
   for (final pair in const {
+    'cache detected': 'Обнаружена ошибка кэша VPN',
+    'cache isolated': 'Старый кэш VPN сохранён отдельно',
+    'cache missing': 'Кэш VPN отсутствует',
+    'cache failed': 'Сбой восстановления кэша. Отключите VPN и откройте вкладку «Защита».',
+    'cache repeated': 'Ошибка кэша повторилась. Автоповторы остановлены. Сохраните отчёт.',
     'preflight ': 'Доступно по TCP · ',
     'route switch': 'Проверяем другой сервер',
     'route confirmed': 'Новый маршрут проверен',
