@@ -358,6 +358,15 @@ class _Page extends ConsumerState<ConnectionPage> {
 String _describe(String original) {
   var item = original;
   for (final pair in const {
+    'preflight ': 'Доступно по TCP · ',
+    'route switch': 'Проверяем другой сервер',
+    'route confirmed': 'Новый маршрут проверен',
+    'route exhausted': 'Нет подтверждённого маршрута',
+    'service reset': 'Повторный запуск сетевой службы',
+    'selector ': 'Выбор сервера · ',
+    'port-busy': 'локальный порт занят',
+    'rules': 'не загрузились правила',
+    'rpc-': 'код связи с ядром ',
     'network wifi': 'Сеть Wi-Fi',
     'network none': 'Нет сети',
     'network cellular': 'Мобильная сеть',
@@ -386,6 +395,7 @@ String _describe(String original) {
     'failed': 'ошибка',
     'refused': 'соединение отклонено',
     'permission': 'нет разрешения',
+    ' network': ' сеть недоступна',
     ' io': ' ошибка ввода-вывода',
     '-1ms': '',
     'ms': ' мс',

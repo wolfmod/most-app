@@ -50,7 +50,39 @@ object MostRecovery {
     @Volatile private var errorCode=""
     fun acceptsTun(vpn: VPNService) = owner === vpn && !stopping
     private var linkId:List<Any?>?=null
-    private val history=ArrayDeque<Pair<Long,String>>()
+    private val history by lazy {
+        ArrayDeque<Pair<Long,String>>().apply {
+            val wall=System.currentTimeMillis()
+            prefs.getString("history","").orEmpty().lineSequence().take(160).forEach { line ->
+                val t=line.substringBefore(' ').toLongOrNull()
+                if(t!=null && wall-t in 0L..86400000L && line.length<=96) addLast(t to line.substringAfter(' '))
+            }
+        }
+    }
+    @Volatile private var picker=RoutePicker()
+    @Volatile private var startupFault=false
+    suspend fun preflight(vpn:VPNService, path:String) {
+        if (!acceptsTun(vpn)) return
+        val count=picker.prepare(vpn,path) ?: return
+        if (acceptsTun(vpn)) record("preflight $count")
+    }
+    // A failed startup may never reach openTun and activate the watchdog.
+    fun startupFailure(path:String,code:Int): Boolean {
+        val vpn=owner ?: return false
+        if (!acceptsTun(vpn) || path != prefs.getString("path",null)) return false
+        record("#0 start rpc-"+code.coerceIn(0,99))
+        if(!Settings.recoveryEnabled || code !in setOf(2,4,8,10,13,14)) return false
+        synchronized(vpn) {
+            if(!acceptsTun(vpn) || !vpn.blockApplications()) return false
+            synchronized(this) {
+                if(!acceptsTun(vpn)) return false
+                epoch++; live=true; stage="blocked"; startupFault=true
+                events.trySend("retry")
+            }
+        }
+        warn(vpn)
+        return true
+    }
     private fun now()=SystemClock.elapsedRealtime()
     private fun stamp(source:String,path:String):String {
         val hash=MessageDigest.getInstance("SHA-256")
@@ -70,7 +102,12 @@ object MostRecovery {
                 "Нужен Android 10+ без списков исключений VPN"
             }
         }
-        check(prefs.edit().putString("path",path).putString("source",source)
+        val oldPath = prefs.getString("path",null).orEmpty()
+        val leavingStrict = !Settings.strictServerModeEnabled && source == prefs.getString("source",null) &&
+            (oldPath.endsWith(".most-strict.json") || prefs.getInt("strict",0)==1)
+        check(prefs.edit().putString("path",path)
+            .putInt("strict", if (Settings.strictServerModeEnabled) 1 else 0)
+            .putInt("return_auto", if (leavingStrict) 1 else 0).putString("source",source)
             .putInt("port",port).putString("seal",stamp(source,path)).commit())
     }
     private fun request():StartRequest {
@@ -88,17 +125,22 @@ object MostRecovery {
     private fun client()=GrpcClientProvider.grpcClient.create(CoreClient::class)
     fun resumeSaved() {
         val req=request()
-        check(client().Start().executeBlocking(req).core_state==CoreStates.STARTED)
+        try {
+            check(GrpcClientProvider.recoveryClient().Start().executeBlocking(req).core_state==CoreStates.STARTED)
+        } catch(e:Exception) {
+            record("#0 start "+reason(e))
+            if(!startupFailure(req.config_path,(e as? com.squareup.wire.GrpcException)?.grpcStatus?.code ?: 2)) throw e
+        }
     }
     @Synchronized fun attach(service:VPNService) {
         worker?.cancel()
         sessionStart=System.currentTimeMillis()
-        errorCode=""; stopping=false
+        errorCode=""; stopping=false; startupFault=false; picker=RoutePicker()
         owner=service; epoch++; live=false; manual=false; linkId=null
         stage="starting"; since=now(); latency=-1; reconnects=0; lastChange=0; lastRecovery=0
         val queue=Channel<String>(Channel.CONFLATED)
         events=queue
-        worker=CoroutineScope(Dispatchers.IO).launch { monitor(service,queue) }
+        worker=CoroutineScope(Dispatchers.IO).launch { monitor(service,queue,picker) }
     }
     @Synchronized fun established() {
         if(owner==null || stopping) return
@@ -130,8 +172,9 @@ object MostRecovery {
     }
     @Synchronized private fun record(text:String) {
         val time=System.currentTimeMillis()
-        while(history.isNotEmpty() && (history.size>=120 || time-history.first().first>86400000)) history.removeFirst()
+        while(history.isNotEmpty() && (history.size>=160 || time-history.first().first>86400000)) history.removeFirst()
         history.addLast(time to text)
+        prefs.edit().putString("history",history.joinToString("\n") { it.first.toString()+" "+it.second }).apply()
     }
     @Synchronized fun snapshot():Map<String,Any?> {
         val link=DefaultNetworkListener.state.value
@@ -164,6 +207,18 @@ object MostRecovery {
     private class CoreFailure(val code:Int): Exception()
     private fun reason(e:Exception) = when (e) {
         is CoreFailure -> "core-" + e.code
+        is com.squareup.wire.GrpcException -> {
+            val detail=e.grpcMessage.orEmpty().lowercase()
+            when {
+                "address already in use" in detail -> "port-busy"
+                "permission denied" in detail -> "permission"
+                "rule-set" in detail || "rule set" in detail -> "rules"
+                "network is unreachable" in detail -> "network"
+                "lookup " in detail -> "dns"
+                "timeout" in detail || "deadline exceeded" in detail -> "timeout"
+                else -> "rpc-"+e.grpcStatus.code
+            }
+        }
         is java.net.ConnectException -> "refused"
         is java.net.UnknownHostException -> "dns"
         is javax.net.ssl.SSLException -> "tls"
@@ -218,7 +273,7 @@ object MostRecovery {
                 .setOnlyAlertOnce(true).setOngoing(true).setContentIntent(intent).build())
         }
     }
-    private suspend fun monitor(vpn:VPNService, queue:Channel<String>) {
+    private suspend fun monitor(vpn:VPNService, queue:Channel<String>, routes:RoutePicker) {
         val policy=RecoveryPolicy()
         var wait=60000L
         var attempt=0
@@ -226,10 +281,12 @@ object MostRecovery {
         var sequence=0L
         var lastStep=0L
         var rebuild=false
+        var coldFailures=0
+        var firstCheck=true
         while(currentCoroutineContext().isActive && owner===vpn) {
             val event=withTimeoutOrNull(wait) { queue.receiveCatching().getOrNull() }?:"timer"
-            wait=if(Application.powerManager.isInteractive) 90000L else 300000L
-            if(!live || owner!==vpn) continue
+            wait=if(Application.powerManager.isInteractive) 45000L else 180000L
+            if(!live || owner!==vpn || stopping) continue
             if(event=="wake" && now()-lastStep<12000 && stage=="ok") continue
             if(event=="link") {
                 policy.transition()
@@ -239,7 +296,7 @@ object MostRecovery {
             val link=DefaultNetworkListener.state.value
             if(link?.ready!=true) {
                 if (stage!="waiting") record("network none")
-                stage="waiting"; latency=-1; policy.transition()
+                stage="waiting"; latency=-1; policy.transition(); wait=15000
                 // Do not restart when offline. Warn only for sustained outages.
                 delay(2000)
                 if (epoch==generation && owner===vpn && live && DefaultNetworkListener.state.value?.ready!=true) {
@@ -251,15 +308,42 @@ object MostRecovery {
             if(event=="link" && !Settings.networkChecks && !vpn.guarded && !manual) {
                 stage="unknown";continue
             }
-            if(event=="start") delay(1200)
+            if(event=="start") delay(450)
             if(epoch!=generation || owner!==vpn) continue
             if(policy.failures==0 && event!="retry") { sequence=now();attempt++ }
             val recovering=policy.failures>0
-            val forced=manual
+            val startingOver=startupFault
+            val forced=manual || (startingOver && link.validated)
+            if(forced) startupFault=false
+            if(startingOver) rebuild=true
             manual=false
             if(event!="timer" || vpn.guarded) stage="checking"
             // A proxy still responding behind a parked TUN is not a working VPN.
-            val (result, error)=if(forced || vpn.guarded) null to "" else probe(alternate)
+            fun valid()=owner===vpn && epoch==generation && live && !stopping
+            var measured:Long?=null
+            suspend fun choose(startup:Boolean) {
+                if(!valid() || vpn.guarded || !link.validated || !Settings.recoveryEnabled ||
+                    Settings.strictServerModeEnabled) return
+                try {
+                    routes.choose(vpn,startup,::valid,{
+                        val (ms,why)=probe(alternate)
+                        measured=ms
+                        if(ms==null && valid()) {
+                            alternate=!alternate
+                            record("#$attempt probe $why")
+                        }
+                        ms!=null
+                    }) { action -> if(valid()) record("#$attempt route $action") }
+                } catch(e:CancellationException) { throw e }
+                catch(e:Exception) { if(valid()) record("#$attempt selector "+reason(e)) }
+            }
+            if(firstCheck && !forced && !vpn.guarded) {
+                firstCheck=false
+                choose(true)
+            }
+            if(!valid()) continue
+            val (result, error)=if(forced || vpn.guarded) null to "" else if(measured!=null)
+                measured to "" else probe(alternate)
             if(epoch!=generation || owner!==vpn || !live) continue
             if(error.isNotEmpty()) {
                 errorCode="probe "+error
@@ -271,14 +355,21 @@ object MostRecovery {
             // A network without confirmed internet must not spend its restart budget.
             var step=policy.decide(now(),link.kind,true,result,Settings.recoveryEnabled,
                 Settings.slowRecovery,link.validated)
-            if(forced)
-                step=RecoveryPolicy.Step.RESTART
+            if(forced) step=RecoveryPolicy.Step.RESTART
+            if(step==RecoveryPolicy.Step.REFRESH && result==null && !vpn.guarded) {
+                choose(false)
+                if(!valid()) continue
+                if(measured!=null) {
+                    latency=measured!!
+                    step=policy.decide(now(),link.kind,true,measured,true,false,link.validated)
+                }
+            }
             record("#"+attempt+" "+event+" "+step.name+" "+latency+"ms")
             when(step) {
                 RecoveryPolicy.Step.WAIT -> stage="waiting"
                 RecoveryPolicy.Step.HEALTHY -> {
                     if(vpn.guarded) { stage="blocked";continue }
-                    stage="ok"; errorCode=""; rebuild=false; Application.notification.cancel(ALERT)
+                    stage="ok"; errorCode=""; rebuild=false; coldFailures=0; Application.notification.cancel(ALERT)
                     if(event=="retry" || recovering) {
                         lastRecovery=System.currentTimeMillis()
                         record("#"+attempt+" verified "+(now()-sequence)+"ms")
@@ -296,14 +387,15 @@ object MostRecovery {
                     }
                     if(owner!==vpn || epoch!=generation || !live) continue
                     stage=if(vpn.guarded) "blocked" else "failed"
-                    warn(vpn);wait=if(link.validated) 15000 else 45000
+                    warn(vpn)
+                    wait=if(link.validated && Settings.recoveryEnabled)
+                        policy.remaining(now()).coerceIn(1500L,40000L) else 15000
                     if(!vpn.guarded) {
                         errorCode="guard failed"
                         record("#$attempt "+errorCode)
                         continue
                     }
                     if(step==RecoveryPolicy.Step.HOLD) continue
-                    fun valid()=owner===vpn && epoch==generation && live
                     var phase="profile"
                     fun failure(e:Exception) {
                         if(owner!==vpn || !live) return
@@ -338,6 +430,12 @@ object MostRecovery {
                             if(!vpn.guarded) continue
                             stage="recovering"
                             record("#$attempt rebuild")
+                            coldFailures++
+                            if(coldFailures>=2) {
+                                record("#$attempt service reset")
+                                vpn.resetSession(::valid)
+                                if(!valid()) continue
+                            }
                             vpn.rebuildCore(::valid, { phase=it }) {
                                 phase="profile"
                                 val checked=request()
@@ -351,7 +449,10 @@ object MostRecovery {
                             }
                         }
                         delay(650)
-                        if(valid()) queue.trySend("retry")
+                        if(valid()) {
+                            firstCheck=true
+                            queue.trySend("retry")
+                        }
                     } catch(e:CancellationException) { throw e }
                     catch(e:Exception) { failure(e) }
                 }

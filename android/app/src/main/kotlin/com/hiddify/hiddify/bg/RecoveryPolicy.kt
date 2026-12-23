@@ -20,6 +20,7 @@ internal class RecoveryPolicy {
         next = 0
         attempts = 0
     }
+    fun remaining(now: Long) = (next - now).coerceAtLeast(0L)
     fun transition() { failures=0; slow=0 }
     fun decide(now:Long, kind:String, ready:Boolean, elapsed:Long?, auto:Boolean, detectSlow:Boolean, validated:Boolean=true): Step {
         if(!ready) { transition(); return Step.WAIT }
@@ -45,7 +46,7 @@ internal class RecoveryPolicy {
         if(!auto) return Step.HOLD
         if(failures==2) return Step.REFRESH
         if(!validated || now<next) return Step.HOLD
-        next=now+(15000L shl minOf(attempts++,4))
+        next=now+(5000L shl minOf(attempts++,3))
         return Step.RESTART
     }
 }

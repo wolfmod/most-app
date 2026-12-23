@@ -54,6 +54,16 @@ object GrpcClientProvider {
         .build()
 
 
+    fun routeClient(): CoreClient = GrpcClient.Builder()
+        .client(okHttpClient.newBuilder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build())
+        .baseUrl("http://127.0.0.1:${Settings.grpcServiceModePort}")
+        .build().create(CoreClient::class)
+
     fun recoveryClient(): CoreClient = GrpcClient.Builder()
         .client(okHttpClient.newBuilder()
             .proxy(java.net.Proxy.NO_PROXY)

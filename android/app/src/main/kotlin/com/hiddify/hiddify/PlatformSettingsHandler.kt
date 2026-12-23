@@ -152,6 +152,11 @@ class PlatformSettingsHandler : FlutterPlugin, MethodChannel.MethodCallHandler, 
                     call.argument<Int>("port")!!,call.argument<Boolean>("mapped")!!)
                 null
             }
+            "most_start_fault" -> GlobalScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                result.reply {
+                    MostRecovery.startupFailure(call.argument<String>("path")!!,call.argument<Int>("code")!!)
+                }
+            }
             "most_status" -> result.reply { MostRecovery.snapshot() }
             "most_check", "most_reconnect" -> {
                 MostRecovery.signal(if(call.method=="most_check") "check" else "manual")

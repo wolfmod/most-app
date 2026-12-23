@@ -66,7 +66,7 @@ void main() {
   const profile =
       '{"outbounds":[{"type":"vless","tag":"NL 1","server":"192.0.2.1","server_port":443},{"type":"vless","tag":"KZ 1","server":"192.0.2.2","server_port":443}]}';
   final servers = StrictServerPolicy.catalog(profile);
-  Future<ProviderContainer> setup() async {
+  Future<ProviderContainer> setup({bool blocked = false}) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final container = ProviderContainer(
@@ -77,11 +77,12 @@ void main() {
         strictServerCatalogProvider.overrideWith((ref) async => servers),
         healthProvider.overrideWith(
           (ref) => Stream.value({
-            'stage': 'ok',
+            'stage': blocked ? 'blocked' : 'ok',
+            if (blocked) ...{'guard': true, 'active': true, 'error': 'start port-busy'},
             'validated': true,
             'transport': 'wifi',
             'uptime': 1654,
-            'ms': 92,
+            'ms': blocked ? -1 : 92,
             'v4': true,
             'rate': 2401,
             'frequency': 5180,
@@ -131,6 +132,24 @@ void main() {
     expect(() => AppRoutes.read('invalid'), throwsFormatException);
     expect(() => AppRoutes.read(AppRoutes('p', {'ru.most.app': 'x'}).encode()), throwsFormatException);
   });
+  test('recovery reports include classified startup and failover events only', () {
+    final now = DateTime.utc(2026, 1, 1, 12);
+    final history = [
+      'preflight 5', '#1 route switch', '#1 route confirmed', '#2 route exhausted',
+      '#2 start rpc-14', '#2 selector timeout', '#2 service reset', '#3 start rules',
+      '#3 start rpc-14 personal', '#3 route switch personal', 'preflight 12',
+    ];
+    final report = DiagnosticReport(
+      [jsonEncode({'time': now.toIso8601String(), 'event': 'result', 'failure_type': 'InvalidConfig'})],
+      {'history': [for (final e in history) '${now.millisecondsSinceEpoch} $e']}, now,
+    ).lines(ReportPeriod.all).join('\n');
+    for (final e in history.take(8)) {
+      expect(report, contains(e));
+    }
+    expect(report, contains('InvalidConfig'));
+    expect(report, isNot(contains('personal')));
+    expect(report, isNot(contains('preflight 12')));
+  });
   for (final scale in [1.0, 2.0]) {
     testWidgets('preview, copy, save and cancel report $scale', (tester) async {
       tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
@@ -151,7 +170,7 @@ void main() {
           ],
         },
         now,
-        version: '1.4.1+13',
+        version: '1.4.2+14',
         core: '4.1.0',
       );
       String? saved, copied;
@@ -219,6 +238,32 @@ void main() {
       expect(find.text('Сохранение отменено'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+    testWidgets('guarded startup failure $scale', (tester) async {
+      tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = await setup(blocked: true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(useMaterial3: true, colorScheme: MostPalette.darkScheme, fontFamily: 'MostTest'),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!,
+          ),
+          home: const RepaintBoundary(key: Key('capture'), child: ConnectionPage(server: 'Автовыбор')),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('Интернет приостановлен'), findsOneWidget);
+      expect(find.textContaining('локальный порт занят'), findsOneWidget);
+      expect(find.text('VPN включён'), findsNothing);
+      await capture(tester, 'blocked-$scale');
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('status, app assignment and protection $scale', (tester) async {
       tester.view.physicalSize = Size(scale == 1.0 ? 390 : 320, 850);
       tester.view.devicePixelRatio = 1;

@@ -31,7 +31,7 @@ fun main() {
     check(sample(2300,kind="cellular",slow=true)==HEALTHY)
     p.onReady("wifi-a")
     check(sample()==CONFIRM && sample()==REFRESH)
-    for (delay in listOf(0, 16, 31, 61, 121, 241)) {
+    for (delay in listOf(0, 5, 10, 20, 40, 40)) {
         t += delay*1000
         check(sample()==RESTART)
     }
@@ -49,5 +49,16 @@ fun main() {
     p.onReady("unvalidated")
     repeat(10) { check(p.decide(++t,"wifi",true,null,true,false,false)!=RESTART) }
     check(sample()==RESTART)
-    println("RecoveryPolicy OK")
+    check(p.remaining(t)==5000L)
+    check(RoutePolicy.automatic("lowest",null,false))
+    check(RoutePolicy.automatic("a","a",false))
+    check(!RoutePolicy.automatic("a","b",false))
+    check(!RoutePolicy.automatic("lowest","lowest",true))
+    val samples=listOf("a","b","c","direct","d","old","e").mapIndexed { i,tag ->
+        RoutePolicy.Sample(tag,100-i,if(tag=="old") 10L else 100L)
+    }
+    check(RoutePolicy.candidates(samples,setOf("a","b","c","d","old"),listOf("e","a","direct"),
+        "c",90,110)==listOf("d","b","a"))
+    check(RoutePolicy.candidates(samples,setOf("a","b"),listOf("b","b","direct"),"a",101,110)==listOf("b"))
+    println("RecoveryPolicy + RoutePolicy OK")
 }

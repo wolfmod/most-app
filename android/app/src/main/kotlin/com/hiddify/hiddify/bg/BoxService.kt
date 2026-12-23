@@ -157,11 +157,22 @@ class BoxService(
 
     // Keep the Android foreground service, network listener and blocking TUN
     // while replacing the background core and its local RPC server.
+    private var renewSession = false
     fun rebuildCore(valid: () -> Boolean, phase: (String) -> Unit, start: () -> Unit) {
         synchronized(coreLock) {
             if (!valid()) return
             phase("close")
-            Mobile.close(4L)
+            if (renewSession) {
+                cleanupStep("stale-core") { Mobile.close(4L) }
+                if (!valid()) return
+                fileDescriptor?.let { fd -> cleanupStep("stale-tun") { fd.close() } }
+                fileDescriptor = null
+                DefaultNetworkMonitor.setListener(null)
+                DefaultNetworkListener.renew()
+                renewSession = false
+            } else {
+                Mobile.close(4L)
+            }
             if (!valid()) return
             phase("setup")
             setupCore()
@@ -171,9 +182,19 @@ class BoxService(
         }
     }
 
+    // Reinitialise the Android side without destroying the foreground VpnService
+    // or dropping its blocking descriptor. Keep the same owner and cancel token.
+    fun resetSession(valid: () -> Boolean) {
+        synchronized(coreLock) {
+            if (!valid()) return
+            check(service is VPNService && service.guarded)
+            renewSession = true
+        }
+    }
+
     private suspend fun startService() {
         try {
-            status.postValue(Status.Starting)
+            if (!Settings.startedByUser) return
             Log.d(TAG, "starting service")
             withContext(Dispatchers.Main) {
                 notification.show(activeProfileName, R.string.status_starting)
@@ -199,12 +220,33 @@ class BoxService(
                 MostRecovery.attach(service)
             }
             DefaultNetworkMonitor.start()
+            if (service is VPNService) {
+                MostRecovery.preflight(service, selectedConfigPath)
+                if (!MostRecovery.acceptsTun(service)) return
+            }
             try {
-                synchronized(coreLock) { setupCore() }
+                for (attempt in 0..2) {
+                    try {
+                        synchronized(coreLock) {
+                            if (service is VPNService && !MostRecovery.acceptsTun(service)) return
+                            setupCore()
+                        }
+                        break
+                    } catch (e: Exception) {
+                        if (service !is VPNService || !Settings.recoveryEnabled ||
+                            e is SecurityException || attempt == 2) throw e
+                        delay(400L shl attempt)
+                        synchronized(coreLock) {
+                            if (!MostRecovery.acceptsTun(service)) return
+                            cleanupStep("partial-core") { Mobile.close(4L) }
+                        }
+                    }
+                }
             } catch (e: Exception) {
-                stopAndAlert(Alert.CreateService, e.message)
+                stopAndAlert(Alert.CreateService, e.javaClass.simpleName)
                 return
             }
+            if (service is VPNService && !MostRecovery.acceptsTun(service)) return
             status.postValue(Status.Started)
 
             if (!flutterStart && service is VPNService) {
@@ -289,9 +331,9 @@ class BoxService(
 
     private fun stopService() {
         if (status.value == Status.Stopped || status.value == Status.Stopping) return
+        Settings.startedByUser = false
         if (service is VPNService) { MostRecovery.stop(service); service.releaseGuard() }
         status.value = Status.Stopping
-        Settings.startedByUser = false
         if (receiverRegistered) {
             cleanupStep("receiver") { service.unregisterReceiver(receiver) }
             receiverRegistered = false
@@ -355,7 +397,10 @@ class BoxService(
     @OptIn(DelicateCoroutinesApi::class)
     @Suppress("SameReturnValue")
     internal fun onStartCommand(fromFlutter:Boolean=false): Int {
-        if (status.value != Status.Stopped) return Service.START_NOT_STICKY
+        val mode = if (service is VPNService && Settings.resumeEnabled) Service.START_STICKY
+            else Service.START_NOT_STICKY
+        if (status.value != Status.Stopped) return if (status.value == Status.Stopping) Service.START_NOT_STICKY else mode
+        Settings.startedByUser = true
         flutterStart = fromFlutter
         status.value = Status.Starting
 
@@ -371,7 +416,6 @@ class BoxService(
         }
 
         GlobalScope.launch(Dispatchers.IO) {
-            Settings.startedByUser = true
             initialize()
 //            try {
 //                startCommandServer()
@@ -381,7 +425,7 @@ class BoxService(
 //            }
             startService()
         }
-        return Service.START_NOT_STICKY
+        return mode
     }
 
     fun onBind(intent: Intent): IBinder {

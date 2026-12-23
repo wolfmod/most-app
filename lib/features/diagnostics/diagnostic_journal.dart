@@ -35,6 +35,7 @@ class DiagnosticJournal {
           value is String &&
           const {
             'ok',
+            'recovering',
             'failed',
             'timeout',
             'socket',
@@ -52,6 +53,14 @@ class DiagnosticJournal {
       } else if (key == 'failure_type' &&
           value is String &&
           const {
+            'UnexpectedConnectionFailure',
+            'MissingVpnPermission',
+            'MissingNotificationPermission',
+            'MissingPrivilege',
+            'InvalidConfigOption',
+            'InvalidConfig',
+            'BackgroundCoreNotAvailable',
+            'MissingWarpLicense',
             'SocketException',
             'TimeoutException',
             'HandshakeException',

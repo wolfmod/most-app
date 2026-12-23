@@ -84,9 +84,9 @@ class DiagnosticReport {
   bool valid(DateTime time) => !time.isAfter(now) && now.difference(time) <= const Duration(days: 2);
 
   static final _native = RegExp(
-    r'^\d{13} (?:network (?:wifi|cellular|ethernet|none|other)|service stopped|#\d{1,9} '
-    r'(?:verified \d+ms|restart-failed|rebuild|(?:profile|guard|probe|restart|tun|setup|close|start) '
-    r'(?:core-\d{1,4}|http-\d{3}|refused|dns|tls|timeout|io|permission|failed)|'
+    r'^\d{13} (?:preflight [0-8]|network (?:wifi|cellular|ethernet|none|other)|service stopped|#\d{1,9} '
+    r'(?:service reset|route (?:switch|confirmed|exhausted)|verified \d+ms|restart-failed|rebuild|(?:selector|profile|guard|probe|restart|tun|setup|close|start) '
+    r'(?:rpc-\d{1,2}|port-busy|network|rules|core-\d{1,4}|http-\d{3}|refused|dns|tls|timeout|io|permission|failed)|'
     r'(?:start|timer|check|link|retry|wake|manual) (?:CONFIRM|HEALTHY|REFRESH|HOLD|RESTART|WAIT) -?\d+ms))$',
   );
 

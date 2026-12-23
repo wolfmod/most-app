@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:fpdart/fpdart.dart';
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
@@ -134,9 +135,29 @@ class HiddifyCoreService with InfraLogger {
     });
   }
 
+  bool recoveringStart = false;
+
+  Future<bool> _recoverStartup(String path, int code) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      final retry = await const MethodChannel('com.hiddify.app/platform')
+          .invokeMethod<bool>('most_start_fault', {'path': path, 'code': code});
+      if (retry == true) {
+        recoveringStart = true;
+        statusController.add(currentState = const CoreStatus.starting());
+        ref.read(coreRestartSignalProvider.notifier).restart();
+        return true;
+      }
+    } on Exception {
+      loggy.warning('Recovery service unavailable');
+    }
+    return false;
+  }
+
   TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) {
     return TaskEither(() async {
       statusController.add(currentState = const CoreStatus.starting());
+      recoveringStart = false;
       loggy.debug("starting");
       final background = await core.setupBackground(path, name);
       if (background != const CoreStatus.started()) {
@@ -165,9 +186,14 @@ class HiddifyCoreService with InfraLogger {
             // configContent: content,
             disableMemoryLimit: disableMemoryLimit,
           ),
+          options: Platform.isAndroid ? CallOptions(timeout: const Duration(seconds: 20)) : null,
         );
         ref.read(coreRestartSignalProvider.notifier).restart();
         if (res.messageType != MessageType.ALREADY_STARTED && res.messageType != MessageType.EMPTY) {
+          if (const {2, 3, 4, 5, 8, 9, 10}.contains(res.messageType.value) &&
+              !res.message.toLowerCase().contains('denied') && await _recoverStartup(path, 2)) {
+            return right(unit);
+          }
           final alert = res.message.contains("denied") ? CoreAlert.requestVPNPermission : CoreAlert.startFailed;
           currentState = CoreStatus.stopped(
             alert: alert,
@@ -182,7 +208,10 @@ class HiddifyCoreService with InfraLogger {
           );
         }
       } on GrpcError catch (e) {
-        loggy.error("failed to start bg core: $e");
+        if (!(e.message ?? '').toLowerCase().contains('denied') && await _recoverStartup(path, e.code)) {
+          return right(unit);
+        }
+        loggy.error("failed to start bg core: ${e.code}");
         ref.read(coreRestartSignalProvider.notifier).restart();
         if (e.code == StatusCode.unavailable) {
           return left(const ConnectionFailure.unexpected("background core is not started yet!"));
@@ -465,7 +494,10 @@ class HiddifyCoreService with InfraLogger {
             loggy.error("status", "done");
             if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
-          .endWith(CoreInfoResponse(coreState: CoreStates.STOPPED))
+          .transform(StreamTransformer<CoreInfoResponse, CoreInfoResponse>.fromHandlers(handleDone: (sink) {
+            if (!Platform.isAndroid) sink.add(CoreInfoResponse(coreState: CoreStates.STOPPED));
+            sink.close();
+          }))
           .map((event) {
             currentState = CoreStatus.fromCoreInfo(event);
             statusController.add(currentState);

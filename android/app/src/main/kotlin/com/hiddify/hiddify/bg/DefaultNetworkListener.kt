@@ -70,6 +70,17 @@ object DefaultNetworkListener {
             throw e
         }
     }
+    @Synchronized fun renew() {
+        val previous = current ?: return
+        current = null
+        try {
+            start()
+        } catch (e: RuntimeException) {
+            current = previous
+            throw e
+        }
+        runCatching { manager.unregisterNetworkCallback(previous) }
+    }
     @Synchronized fun stop() {
         val old=current
         current=null

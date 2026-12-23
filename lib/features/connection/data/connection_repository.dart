@@ -168,10 +168,21 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
         (error) => unawaited(
           diagnostics.journal.record(DiagnosticEvent.result, {
             'outcome': 'failed',
-            'failure_type': error.runtimeType.toString(),
+            'failure_type': switch (error) {
+              MissingVpnPermission() => 'MissingVpnPermission',
+              MissingNotificationPermission() => 'MissingNotificationPermission',
+              MissingPrivilege() => 'MissingPrivilege',
+              InvalidConfigOption() => 'InvalidConfigOption',
+              InvalidConfig() => 'InvalidConfig',
+              BackgroundCoreNotAvailable() => 'BackgroundCoreNotAvailable',
+              MissingWarpLicense() => 'MissingWarpLicense',
+              _ => 'UnexpectedConnectionFailure',
+            },
           }),
         ),
-        (_) => unawaited(diagnostics.journal.record(DiagnosticEvent.result, {'outcome': 'ok'})),
+        (_) => unawaited(diagnostics.journal.record(DiagnosticEvent.result, {
+          'outcome': !restart && singbox.recoveringStart ? 'recovering' : 'ok',
+        })),
       );
       return result;
     } finally {

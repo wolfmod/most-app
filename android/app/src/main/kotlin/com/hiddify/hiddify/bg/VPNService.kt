@@ -25,8 +25,15 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
 
     private val service = BoxService(this, this)
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) =
-        service.onStartCommand(intent?.getBooleanExtra("most_flutter", false) == true)
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null && (!Settings.startedByUser || !Settings.resumeEnabled)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        return service.onStartCommand(intent?.getBooleanExtra("most_flutter", false) == true)
+    }
+
+    fun resetSession(valid: () -> Boolean) = service.resetSession(valid)
 
     override fun onBind(intent: Intent): IBinder {
         val binder = super.onBind(intent)
