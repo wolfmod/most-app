@@ -313,7 +313,12 @@ void main() {
       await tester.pumpAndSettle();
       final repair = find.text('Восстановить работу VPN');
       expect(repair, findsOneWidget);
-      await tester.pumpAndSettle();
+      // The headless font can push the button below the fold at 200%.
+      if (repair.hitTestable().evaluate().isEmpty) {
+        await Scrollable.ensureVisible(tester.element(repair), alignment: 0.5);
+        await tester.pumpAndSettle();
+      }
+      expect(repair.hitTestable(), findsOneWidget);
       await capture(tester, 'repair-$scale');
       for (final choice in ['Отмена', 'Сбросить']) {
         expect(repairs, 0);
