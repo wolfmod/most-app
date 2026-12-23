@@ -43,6 +43,33 @@ void main() {
     });
   }
 
+  for (final type in ['local', 'remote']) {
+    test('reopen $type profile with legacy JSON null and SQL NULL headers', () async {
+      final schema = await SchemaVerifier(GeneratedHelper()).schemaAt(5);
+      final raw = schema.rawDatabase;
+      addTearDown(raw.dispose);
+      raw.execute(
+        "INSERT INTO profile_entries (id,type,active,name,url,last_update,populated_headers) "
+        "VALUES ('one','$type',1,'Saved','https://example.invalid/a','2026-12-22T15:00:00Z','null')",
+      );
+      final db = Db(schema.newConnection());
+      final dao = ProfileDao(db);
+      final profile = (await dao.getById('one'))!.toEntity();
+      expect(profile.populatedHeaders, isNull);
+      expect(profile.toInsertEntry().populatedHeaders.value, isNull);
+      await dao.edit('one', profile.toUpdateEntry());
+      await db.close();
+      final reopened = Db(schema.newConnection());
+      final again = ProfileDao(reopened);
+      final entry = (await again.getById('one'))!;
+      expect(entry.populatedHeaders, isNull);
+      expect(entry.toEntity().active, isTrue);
+      await again.edit('one', profile.copyWith(populatedHeaders: {'flag': 'yes'}).toUpdateEntry());
+      expect((await again.getById('one'))!.toEntity().populatedHeaders, {'flag': 'yes'});
+      await reopened.close();
+    });
+  }
+
   test('preserve existing override and app assignments in v5', () async {
     final schema = await SchemaVerifier(GeneratedHelper()).schemaAt(5);
     final raw = schema.rawDatabase;

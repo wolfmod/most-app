@@ -4,6 +4,8 @@ import 'package:drift/drift.dart';
 import 'package:hiddify/core/db/db.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 
+String? _encodeHeaders(Map<String, dynamic>? headers) => headers == null ? null : jsonEncode(headers);
+
 extension ProfileEntityMapper on ProfileEntity {
   ProfileEntriesCompanion toInsertEntry() => map(
     remote: (rp) => ProfileEntriesCompanion.insert(
@@ -14,7 +16,7 @@ extension ProfileEntityMapper on ProfileEntity {
       url: Value(rp.url),
       lastUpdate: rp.lastUpdate,
       updateInterval: Value(rp.options?.updateInterval),
-      populatedHeaders: Value(jsonEncode(rp.populatedHeaders)),
+      populatedHeaders: Value(_encodeHeaders(rp.populatedHeaders)),
       profileOverride: Value(rp.profileOverride),
       userOverride: Value(rp.userOverride?.toStr()),
       upload: Value(rp.subInfo?.upload),
@@ -30,7 +32,7 @@ extension ProfileEntityMapper on ProfileEntity {
       active: lp.active,
       name: lp.name,
       lastUpdate: lp.lastUpdate,
-      populatedHeaders: Value(jsonEncode(lp.populatedHeaders)),
+      populatedHeaders: Value(_encodeHeaders(lp.populatedHeaders)),
       profileOverride: Value(lp.profileOverride),
       userOverride: Value(lp.userOverride?.toStr()),
     ),
@@ -41,7 +43,7 @@ extension ProfileEntityMapper on ProfileEntity {
       name: Value(rp.name),
       lastUpdate: Value(rp.lastUpdate),
       updateInterval: Value(rp.options?.updateInterval),
-      populatedHeaders: Value(jsonEncode(rp.populatedHeaders)),
+      populatedHeaders: Value(_encodeHeaders(rp.populatedHeaders)),
       profileOverride: Value(rp.profileOverride),
       userOverride: Value(rp.userOverride?.toStr()),
       upload: Value(rp.subInfo?.upload),
@@ -54,7 +56,7 @@ extension ProfileEntityMapper on ProfileEntity {
     local: (lp) => ProfileEntriesCompanion(
       name: Value(lp.name),
       lastUpdate: Value(lp.lastUpdate),
-      populatedHeaders: Value(jsonEncode(lp.populatedHeaders)),
+      populatedHeaders: Value(_encodeHeaders(lp.populatedHeaders)),
       profileOverride: Value(lp.profileOverride),
       userOverride: Value(lp.userOverride?.toStr()),
     ),
@@ -82,8 +84,8 @@ extension ProfileEntryMapper on ProfileEntry {
     Map<String, dynamic>? mPopulatedHeaders;
 
     if (populatedHeaders != null) {
-      final m = jsonDecode(populatedHeaders!) as Map;
-      mPopulatedHeaders = m.cast<String, dynamic>();
+      // Older builds serialized missing headers as the JSON literal null.
+      mPopulatedHeaders = jsonDecode(populatedHeaders!) as Map<String, dynamic>?;
     }
 
     return switch (type) {
