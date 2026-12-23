@@ -31,7 +31,7 @@ class App extends HookConsumerWidget with WidgetsBindingObserver, PresLogger {
   const App({super.key});
 
   void onInactive(WidgetRef ref) {
-    onPause(ref);
+    if (!PlatformUtils.isAndroid) onPause(ref);
   }
 
   void onPause(WidgetRef ref) {

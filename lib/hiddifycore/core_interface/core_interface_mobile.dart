@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:grpc/grpc.dart';
 import 'package:hiddify/core/model/directories.dart';
 import 'package:hiddify/core/utils/laststeam.dart';
+import 'package:hiddify/hiddifycore/core_interface/android_rpc.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
 import 'package:hiddify/hiddifycore/core_interface/mtls_channel_cred.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore_service.pbgrpc.dart';
@@ -15,7 +16,6 @@ import 'package:hiddify/singbox/model/core_status.dart';
 
 import 'package:hiddify/utils/utils.dart';
 import 'package:rxdart/rxdart.dart';
-
 
 class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   static const channelPrefix = "com.hiddify.app";
@@ -32,13 +32,70 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
   bool _isBgClientAvailable = false;
   bool _debug = false;
 
+  @override
+  bool get android => Platform.isAndroid;
+  AndroidRpc? _front;
+  AndroidRpc? _back;
+
   late LastStream<CoreStatus> _status;
+  late final _androidEvents = LastStream<CoreStatus>(
+    Rx.merge([
+      statusChannel.receiveBroadcastStream().map(CoreStatus.fromEvent),
+      alertsChannel.receiveBroadcastStream().map(CoreStatus.fromEvent),
+    ]),
+  );
+
+  @override
+  Future<void> renewBackground() async {
+    if (android) bgClient = await _back!.replace();
+  }
+
+  @override
+  Future<void> closeForeground() async {
+    await _front?.close();
+  }
+
   @override
   Future<String> setup(Directories directories, bool debug, int mode) async {
     final channelOption = [1, 2].contains(mode)
         ? MTLSChannelCredentials(serverPublicKey: serverPublicKey, clientKey: cert)
         : const ChannelCredentials.insecure();
     _debug = debug;
+    Future<void> setupServer() async {
+      await methodChannel.invokeMethod("setup", {
+        "baseDir": directories.baseDir.path,
+        "workingDir": directories.workingDir.path,
+        "tempDir": directories.tempDir.path,
+        "grpcPort": portFront,
+        "mode": mode,
+        "debug": debug,
+      });
+    }
+
+    if (android) {
+      // Subscribe once, before requesting service events.
+      _status = _androidEvents;
+      final front = _front ??= AndroidRpc(portFront, channelOption);
+      final back = _back ??= AndroidRpc(portBack, channelOption);
+      Future<void> probe() async {
+        await HelloClient(front.channel).sayHello(
+          HelloRequest(name: "test"),
+          options: CallOptions(timeout: const Duration(seconds: 2)),
+        );
+      }
+
+      try {
+        await probe();
+      } catch (_) {
+        await front.close();
+        await setupServer();
+        await probe();
+      }
+      fgClient = CoreClient(front.channel);
+      if (!isInitialized()) bgClient = CoreClient(back.channel);
+      return "";
+    }
+
     final helloClient = HelloClient(
       ClientChannel(
         '127.0.0.1',
@@ -56,29 +113,11 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
     } catch (e) {
       //core is not started yet
 
-      await methodChannel.invokeMethod("setup", {
-        "baseDir": directories.baseDir.path,
-        "workingDir": directories.workingDir.path,
-        "tempDir": directories.tempDir.path,
-        "grpcPort": portFront,
-        "mode": mode,
-        "debug": debug,
-      });
+      await setupServer();
       final res = await helloClient.sayHello(HelloRequest(name: "test"));
       loggy.info(res.toString());
     }
 
-    // serverPublicKey = await methodChannel.invokeMethod<Uint8List>("get_grpc_server_public_key") ?? Uint8List.fromList([]);
-    // await methodChannel.invokeMethod(
-    //   "add_grpc_client_public_key",
-    //   {
-    //     "clientPublicKey": ascii.encode(CryptoUtils.encodeEcPublicKeyToPem(cert.publicKey as ECPublicKey)),
-    //   },
-    // );
-    // serverPublicKey = X509Utils.x509CertificateFromPem(String.fromCharCodes(serverPublicKey));
-    // var chanelOption = ChannelOptions(
-    //   credentials: MTLSChannelCredentials(serverPublicKey: serverPublicKey, clientPrivateKey: cert.privateKey as ECPrivateKey),
-    // );
     fgClient = CoreClient(
       ClientChannel(
         '127.0.0.1',
@@ -94,7 +133,6 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
         options: ChannelOptions(credentials: channelOption),
       ),
     );
-    // await start("/sdcard/Android/data/app.hiddify.com/files/configs/cdc633e9-8cfc-4a67-948d-009f779a5c91.json", "hiddify");
     return "";
   }
 
@@ -111,7 +149,7 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
       "debug": _debug,
     });
 
-    _isBgClientAvailable = true;
+    if (!android) _isBgClientAvailable = true;
     loggy.info("Waiting for starting core");
     waitForService:
     for (var i = 0; i < 20; i++) {
@@ -141,13 +179,19 @@ class CoreInterfaceMobile extends CoreInterface with InfraLogger {
       await stopMethodChannel();
       return const CoreStatus.stopped(alert: CoreAlert.startService, message: "starting background core...");
     }
+    await renewBackground();
+    _isBgClientAvailable = true;
     return const CoreStarted();
   }
 
   @override
   Future<bool> stop() async {
+    if (android) {
+      _isBgClientAvailable = false;
+      await _back?.close();
+    }
     await stopMethodChannel();
-    if (!await waitUntilPort(portBack, false, null, maxTry: 10)) {
+    if (!await waitUntilPort(portBack, false, null, maxTry: android ? 30 : 10)) {
       return false;
     }
 

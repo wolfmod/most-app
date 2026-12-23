@@ -50,6 +50,8 @@ class DiagnosticJournal {
           value is String &&
           RegExp(r'^\d{1,5}\.\d{1,5}\.\d{1,5}(?:\+\d{1,9})?$').hasMatch(value)) {
         safe[key] = value;
+      } else if (key == 'phase' && value is String && const {'setup', 'settings', 'profile', 'service'}.contains(value)) {
+        safe[key] = value;
       } else if (key == 'failure_type' &&
           value is String &&
           const {

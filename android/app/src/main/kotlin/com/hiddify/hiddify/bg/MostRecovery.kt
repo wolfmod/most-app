@@ -358,7 +358,7 @@ object MostRecovery {
             }
             if(event=="start") delay(450)
             if(epoch!=generation || owner!==vpn) continue
-            if(policy.failures==0 && event!="retry") { sequence=now();attempt++ }
+            if(attempt==0 || (policy.failures==0 && event!="retry")) { sequence=now();attempt++ }
             val recovering=policy.failures>0
             val startingOver=startupFault || cachePending
             val forced=manual || (startingOver && link.validated)

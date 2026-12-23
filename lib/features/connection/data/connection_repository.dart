@@ -153,21 +153,30 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
       }),
     );
     try {
+      var phase = 'setup';
       final init = restart ? TaskEither<ConnectionFailure, Unit>.of(unit) : setup();
       final result = await init
-          .flatMap((_) => applyConfigOption(profile))
-          .flatMap(
-            (_) => _androidConfigPath(profile).flatMap(
-              (path) => restart
-                  ? singbox.restart(path, profile.name, disableMemoryLimit).mapLeft(UnexpectedConnectionFailure.new)
-                  : singbox.start(path, profile.name, disableMemoryLimit),
-            ),
-          )
+          .flatMap((_) {
+            phase = 'settings';
+            return applyConfigOption(profile);
+          })
+          .flatMap((_) {
+            phase = 'profile';
+            return _androidConfigPath(profile);
+          })
+          .flatMap((path) {
+            phase = 'service';
+            return restart
+                ? singbox.restart(path, profile.name, disableMemoryLimit, settings: _configOptionsSnapshot)
+                    .mapLeft(UnexpectedConnectionFailure.new)
+                : singbox.start(path, profile.name, disableMemoryLimit, settings: _configOptionsSnapshot);
+          })
           .run();
       result.match(
         (error) => unawaited(
           diagnostics.journal.record(DiagnosticEvent.result, {
             'outcome': 'failed',
+            'phase': phase,
             'failure_type': switch (error) {
               MissingVpnPermission() => 'MissingVpnPermission',
               MissingNotificationPermission() => 'MissingNotificationPermission',

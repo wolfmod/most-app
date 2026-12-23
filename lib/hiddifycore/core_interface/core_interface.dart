@@ -6,6 +6,10 @@ class CoreInterface {
   late CoreClient fgClient;
   late CoreClient bgClient;
 
+  bool get android => false;
+  Future<void> renewBackground() async {}
+  Future<void> closeForeground() async {}
+
   Future<String> setup(Directories directories, bool debug, int mode) async {
     return "";
   }

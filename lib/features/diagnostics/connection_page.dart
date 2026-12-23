@@ -14,6 +14,7 @@ import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/strict_mode/strict_mode_provider.dart';
 import 'package:hiddify/features/strict_mode/strict_server_policy.dart';
 
+import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 const mostChannel = MethodChannel('com.hiddify.app/platform');
@@ -35,7 +36,18 @@ final healthProvider = StreamProvider.autoDispose<Map<String, dynamic>>((ref) as
     if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed ||
         WidgetsBinding.instance.lifecycleState == null) {
       try {
-        yield await mostChannel.invokeMapMethod<String, dynamic>('most_status') ?? {};
+        final snapshot = await mostChannel.invokeMapMethod<String, dynamic>('most_status') ?? {};
+        if (!running) return;
+        if (snapshot['active'] == true && snapshot['stage'] == 'ok' && snapshot['guard'] == false) {
+          // A failed observer rebind must never hide the native guard or delay the stop control.
+          unawaited(ref.read(hiddifyCoreServiceProvider).syncAndroidStatus(
+            session: snapshot['sessionStart'] as int?,
+            reconnects: snapshot['reconnects'] as int?,
+          ).catchError((Object _) {
+            // A later verified snapshot retries the subscription.
+          }));
+        }
+        yield snapshot;
       } catch (_) {
         yield {'stage': 'unknown'};
       }

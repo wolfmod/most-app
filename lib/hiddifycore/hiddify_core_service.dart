@@ -13,6 +13,8 @@ import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcommon/common.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore_service.pbgrpc.dart';
+import 'package:hiddify/hiddifycore/core_interface/android_rpc.dart';
+import 'package:hiddify/hiddifycore/core_interface/core_interface.dart';
 import 'package:hiddify/hiddifycore/init_signal.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hiddify/features/log/model/log_level.dart' as config_log_level;
@@ -29,11 +31,52 @@ import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:rxdart/rxdart.dart';
 
 class HiddifyCoreService with InfraLogger {
-  HiddifyCoreService(this.ref);
+  HiddifyCoreService(this.ref, {CoreInterface? interface}) : core = interface ?? getCoreInterface();
   final Ref ref;
 
   // CoreHiddifyCoreService() {}
-  final core = getCoreInterface();
+  final CoreInterface core;
+  final _frontQueue = AndroidRpcQueue();
+  final _backQueue = AndroidRpcQueue();
+  bool _stopping = false;
+  bool _frontClosed = false;
+  (int, int)? _verifiedSession;
+
+  Future<void> _openFront() async {
+    await stopListenSingle('fg');
+    final response = await core.setup(
+      ref.read(appDirectoriesProvider).requireValue,
+      ref.read(debugModeNotifierProvider),
+      3,
+    );
+    if (response.isNotEmpty) throw StateError('setup');
+    _frontClosed = false;
+    await startListeningLogs('fg', core.fgClient);
+  }
+
+  Future<void> _listenBackground({bool starting = false}) async {
+    await startListeningLogs('bg', core.bgClient);
+    await startListeningStatus('bg', core.bgClient, starting: starting);
+  }
+
+  // Native recovery can replace the server while the activity remains visible.
+  // Subscribe to its initial CoreInfo instead of inferring STARTED from a probe.
+  Future<void> syncAndroidStatus({int? session, int? reconnects}) async {
+    if (!core.android || !core.isInitialized() || _stopping) return;
+    final verified = session == null || reconnects == null ? null : (session, reconnects);
+    await _backQueue.run(() async {
+      if (_stopping) return;
+      final replaced = verified != null && verified.$2 > 0 && verified != _verifiedSession;
+      if (!replaced && !recoveringStart && subscriptions.containsKey('bgStatusListener')) return;
+      if (!await core.isActiveBg() || _stopping) return;
+      await stopListenSingle('bg');
+      await core.renewBackground();
+      await _listenBackground();
+      _verifiedSession = verified;
+      recoveringStart = false;
+      ref.read(coreRestartSignalProvider.notifier).restart();
+    });
+  }
 
   CoreStatus currentState = const CoreStatus.stopped();
   final statusController = BehaviorSubject<CoreStatus>();
@@ -88,6 +131,12 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> setup() {
     return TaskEither(() async {
       try {
+        if (core.android) {
+          await _frontQueue.run(_openFront);
+          if (!statusController.hasValue) statusController.add(currentState);
+          if (currentState is! CoreStarting) await syncAndroidStatus();
+          return right(unit);
+        }
         final directories = ref.read(appDirectoriesProvider).requireValue;
         final debug = ref.read(debugModeNotifierProvider);
         final setupResponse = await core.setup(directories, debug, 3);
@@ -106,7 +155,7 @@ class HiddifyCoreService with InfraLogger {
         // ref.read(coreRestartSignalProvider.notifier).restart();
         return right(unit);
       } catch (e) {
-        return left(e.toString());
+        return left(core.android ? 'Не удалось открыть локальную службу Most' : e.toString());
       }
     });
   }
@@ -114,7 +163,22 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> changeOptions(SingboxConfigOption options) {
     return TaskEither(() async {
       loggy.debug("changing options");
-      // latestOptions = options;
+      if (core.android) {
+        // Profile validation and preflight must also work when the VPN is off.
+        try {
+          final ok = await _frontQueue.run(() async {
+            if (_frontClosed || !core.isInitialized()) await _openFront();
+            return AndroidRpc.configure(core.fgClient, jsonEncode(options.toJson()), () async {
+              await core.closeForeground();
+              await _openFront();
+              return core.fgClient;
+            });
+          });
+          return ok ? right(unit) : left('Ядро отклонило настройки профиля');
+        } on Exception {
+          return left('Не удалось передать настройки локальной службе Most');
+        }
+      }
       try {
         final res = await core.fgClient.changeHiddifySettings(
           ChangeHiddifySettingsRequest(hiddifySettingsJson: jsonEncode(options.toJson())),
@@ -148,16 +212,14 @@ class HiddifyCoreService with InfraLogger {
   Future<bool> _recoverStartup(String path, int code, String? message) async {
     if (!Platform.isAndroid) return false;
     try {
-      final retry = await const MethodChannel('com.hiddify.app/platform')
-          .invokeMethod<bool>('most_start_fault', {
-            'path': path,
-            'code': code,
-            'cache': _cachePanicSeen || cachePanic(message),
-          });
+      final retry = await const MethodChannel('com.hiddify.app/platform').invokeMethod<bool>('most_start_fault', {
+        'path': path,
+        'code': code,
+        'cache': _cachePanicSeen || cachePanic(message),
+      });
       if (retry == true) {
         recoveringStart = true;
         statusController.add(currentState = const CoreStatus.starting());
-        ref.read(coreRestartSignalProvider.notifier).restart();
         return true;
       }
     } on Exception {
@@ -166,29 +228,50 @@ class HiddifyCoreService with InfraLogger {
     return false;
   }
 
-  TaskEither<ConnectionFailure, Unit> start(String path, String name, bool disableMemoryLimit) {
+  Future<bool> _configureBackground(SingboxConfigOption? settings) async {
+    if (settings == null) return false;
+    try {
+      return await AndroidRpc.configure(core.bgClient, jsonEncode(settings.toJson()), () async {
+        await stopListenSingle('bg');
+        await core.renewBackground();
+        return core.bgClient;
+      });
+    } on Exception {
+      return false;
+    }
+  }
+
+  TaskEither<ConnectionFailure, Unit> start(
+    String path,
+    String name,
+    bool disableMemoryLimit, {
+    SingboxConfigOption? settings,
+  }) {
     return TaskEither(() async {
       statusController.add(currentState = const CoreStatus.starting());
       recoveringStart = false;
       loggy.debug("starting");
-      final background = await core.setupBackground(path, name);
+      if (core.android) {
+        _stopping = false;
+        await _backQueue.run(() => stopListenSingle('bg'));
+      }
+      final CoreStatus background;
+      try {
+        background = await core.setupBackground(path, name);
+      } on Exception {
+        if (!core.android) rethrow;
+        await stop().run();
+        return left(const ConnectionFailure.backgroundCoreNotAvailable('Не удалось запустить службу VPN'));
+      }
       if (background != const CoreStatus.started()) {
         statusController.add(currentState = const CoreStatus.stopped());
         return left(background.getCoreAlert() ?? const ConnectionFailure.unexpected("failed to start core"));
       }
-      if (!core.isSingleChannel()) {
-        await startListeningLogs("bg", core.bgClient);
-        await startListeningStatus("bg", core.bgClient);
+      if (core.android && !await _configureBackground(settings)) {
+        await stop().run();
+        return left(const ConnectionFailure.backgroundCoreNotAvailable('Не удалось передать настройки службе VPN'));
       }
-      // if (latestOptions != null) {
-      //   await core.bgClient.changeHiddifySettings(
-      //     ChangeHiddifySettingsRequest(
-      //       hiddifySettingsJson: jsonEncode(latestOptions!.toJson()),
-      //     ),
-      //   );
-      // }
-      // final content = await File(path).readAsString();
-      // loggy.debug("starting with content: $content");
+      if (!core.isSingleChannel()) await _listenBackground(starting: core.android);
       try {
         _cachePanicSeen = false;
         final res = await core.bgClient.start(
@@ -204,7 +287,8 @@ class HiddifyCoreService with InfraLogger {
         ref.read(coreRestartSignalProvider.notifier).restart();
         if (res.messageType != MessageType.ALREADY_STARTED && res.messageType != MessageType.EMPTY) {
           if (const {2, 3, 4, 5, 8, 9, 10}.contains(res.messageType.value) &&
-              !res.message.toLowerCase().contains('denied') && await _recoverStartup(path, 2, res.message)) {
+              !res.message.toLowerCase().contains('denied') &&
+              await _recoverStartup(path, 2, res.message)) {
             return right(unit);
           }
           final alert = res.message.contains("denied") ? CoreAlert.requestVPNPermission : CoreAlert.startFailed;
@@ -223,6 +307,10 @@ class HiddifyCoreService with InfraLogger {
       } on GrpcError catch (e) {
         if (!(e.message ?? '').toLowerCase().contains('denied') && await _recoverStartup(path, e.code, e.message)) {
           return right(unit);
+        }
+        if (core.android) {
+          if (currentState is CoreStarting) statusController.add(currentState = const CoreStatus.stopped());
+          return left(const ConnectionFailure.backgroundCoreNotAvailable('Служба VPN не подтвердила запуск'));
         }
         loggy.error("failed to start bg core: ${e.code}");
         ref.read(coreRestartSignalProvider.notifier).restart();
@@ -245,6 +333,24 @@ class HiddifyCoreService with InfraLogger {
   TaskEither<String, Unit> stop() {
     return TaskEither(() async {
       loggy.debug("stopping");
+      if (core.android) {
+        _stopping = true;
+        _verifiedSession = null;
+        recoveringStart = false;
+        statusController.add(currentState = const CoreStatus.stopping());
+        // BoxService owns Mobile.close(4), which already calls Stop.
+        try {
+          await _backQueue.run(() => stopListenSingle('bg'));
+          if (!await core.stop()) return left('Служба VPN ещё завершает работу');
+          latest = [];
+          statusController.add(currentState = const CoreStatus.stopped());
+          return right(unit);
+        } on Exception {
+          return left('Не удалось остановить службу VPN');
+        } finally {
+          _stopping = false;
+        }
+      }
       var errMsg = "";
       try {
         final stopping = core.bgClient.stop(Empty());
@@ -270,10 +376,13 @@ class HiddifyCoreService with InfraLogger {
     });
   }
 
-  TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit) {
+  TaskEither<String, Unit> restart(String path, String name, bool disableMemoryLimit, {SingboxConfigOption? settings}) {
     return TaskEither(() async {
       loggy.debug("restarting");
-      // if (!await core.restart(path, name)) {
+      if (core.android) {
+        if (!await _configureBackground(settings)) return left('Не удалось передать настройки службе VPN');
+        if (!subscriptions.containsKey('bgStatusListener')) await _listenBackground();
+      }
       try {
         _cachePanicSeen = false;
         final res = await core.bgClient.restart(
@@ -284,6 +393,7 @@ class HiddifyCoreService with InfraLogger {
             disableMemoryLimit: disableMemoryLimit,
             delayStart: true,
           ),
+          options: core.android ? CallOptions(timeout: const Duration(seconds: 20)) : null,
         );
         if (res.messageType != MessageType.EMPTY) {
           if (Platform.isAndroid && (_cachePanicSeen || cachePanic(res.message))) {
@@ -297,6 +407,7 @@ class HiddifyCoreService with InfraLogger {
           if (await _recoverStartup(path, e.code, e.message)) return right(unit);
           return left("Ошибка кэша VPN");
         }
+        if (core.android) return left('Служба VPN не подтвердила перезапуск');
         loggy.error("failed to restart bg core: ${e.code}");
         if (e.code == StatusCode.unknown && !(e.message?.contains("HTTP/2 error") ?? false)) {
           return left("${e.message}");
@@ -433,8 +544,10 @@ class HiddifyCoreService with InfraLogger {
       loggy.debug("core is not initialized, returning empty log stream");
       return;
     }
-    await startListeningLogs("bg", core.bgClient);
-    await startListeningLogs("fg", core.fgClient);
+    if (!core.android) {
+      await startListeningLogs("bg", core.bgClient);
+      await startListeningLogs("fg", core.fgClient);
+    }
     try {
       yield* logController.stream;
     } catch (e) {
@@ -496,34 +609,45 @@ class HiddifyCoreService with InfraLogger {
   }
 
   Stream<CoreStatus> watchStatus() async* {
-    await startListeningStatus("bg", core.bgClient);
+    if (!core.android) await startListeningStatus("bg", core.bgClient);
     yield* statusController.stream;
     // .endWith(const CoreStatus.stopped());
   }
 
-  Future<void> startListeningStatus(String key, CoreClient cc) async {
+  Future<void> startListeningStatus(String key, CoreClient cc, {bool starting = false}) async {
     await listenSingle<CoreStatus>(
       "${key}StatusListener",
       () => cc
           .coreInfoListener(Empty(), options: grpcOptions)
+          // The subscription echoes the previous STOPPED before Start runs.
+          .skipWhile(
+            (event) => starting && event.coreState == CoreStates.STOPPED && event.messageType == MessageType.EMPTY,
+          )
           .doOnCancel(() {
             loggy.error("status", "Canceld");
-            if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
+            if (!core.android && currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
           .doOnData((event) {
             loggy.debug("status", event);
-            if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
+            if (!core.android && currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
           .doOnDone(() {
             loggy.error("status", "done");
-            if (currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
+            if (!core.android && currentState == const CoreStatus.started()) currentState = const CoreStatus.stopped();
           })
-          .transform(StreamTransformer<CoreInfoResponse, CoreInfoResponse>.fromHandlers(handleDone: (sink) {
-            if (!Platform.isAndroid) sink.add(CoreInfoResponse(coreState: CoreStates.STOPPED));
-            sink.close();
-          }))
+          .transform(
+            StreamTransformer<CoreInfoResponse, CoreInfoResponse>.fromHandlers(
+              handleDone: (sink) {
+                if (!Platform.isAndroid) sink.add(CoreInfoResponse(coreState: CoreStates.STOPPED));
+                sink.close();
+              },
+            ),
+          )
           .map((event) {
-            if (Platform.isAndroid && key == "bg" && event.coreState == CoreStates.STOPPED && cachePanic(event.message)) {
+            if (Platform.isAndroid &&
+                key == "bg" &&
+                event.coreState == CoreStates.STOPPED &&
+                cachePanic(event.message)) {
               _cachePanicSeen = true;
             }
             currentState = CoreStatus.fromCoreInfo(event);
@@ -573,10 +697,17 @@ class HiddifyCoreService with InfraLogger {
 
     // Cancel and remove
     for (final k in keysToRemove) {
-      final sub = subscriptions[k];
-      await sub?.cancel(); // cancel the subscription
-
-      subscriptions.remove(k);
+      final sub = subscriptions.remove(k);
+      if (sub == null) continue;
+      if (!core.android) {
+        await sub.cancel();
+        continue;
+      }
+      try {
+        await sub.cancel().timeout(const Duration(seconds: 1));
+      } on Exception {
+        // A terminated server must never prevent a native stop.
+      }
     }
   }
 
@@ -589,20 +720,22 @@ class HiddifyCoreService with InfraLogger {
       // return subscriptions[key] as StreamSubscription<T>?;
       await stopListenSingle(key);
     }
-    subscriptions[key] = null;
-    subscriptions[key] = stream().listen(
-      (event) {
-        // loggy.debug(event);
-      },
+    late final StreamSubscription<T> subscription;
+    void remove() {
+      if (identical(subscriptions[key], subscription)) subscriptions.remove(key);
+    }
+
+    subscription = stream().listen(
+      (_) {},
       cancelOnError: true,
-      onError: (error) {
-        loggy.log(loggyl.LogLevel.error, 'Stream error: $error');
+      onDone: remove,
+      onError: (Object error) {
+        remove();
         onError?.call(error);
-        subscriptions[key]?.cancel();
-        subscriptions.remove(key);
       },
     );
-    return subscriptions[key] as StreamSubscription<T>?;
+    subscriptions[key] = subscription;
+    return subscription;
   }
 
   loggyl.LogLevel getLogLevel(LogLevel level) {
@@ -629,6 +762,24 @@ class HiddifyCoreService with InfraLogger {
   }
 
   Future<void> closeFront() async {
+    if (core.android) {
+      await _frontQueue.run(() async {
+        if (!core.isInitialized()) return;
+        await stopListenSingle('fg');
+        try {
+          await core.fgClient.close(
+            CloseRequest(mode: SetupMode.GRPC_NORMAL_INSECURE),
+            options: CallOptions(timeout: const Duration(seconds: 2)),
+          );
+        } on GrpcError {
+          // The foreground server may close its own transport before replying.
+        } finally {
+          _frontClosed = true;
+          await core.closeForeground();
+        }
+      });
+      return;
+    }
     if (!core.isInitialized()) {
       return;
     }

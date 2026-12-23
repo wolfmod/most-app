@@ -8,6 +8,7 @@ import '../lib/features/diagnostics/diagnostic_journal.dart';
 Future<void> main() async {
   const secret = 'not-a-real-secret-VLESS-uuid-subscription-token';
   final safe = DiagnosticJournal.sanitize({
+    'phase': secret,
     'password': secret,
     'url': secret,
     'uuid': secret,
@@ -18,6 +19,7 @@ Future<void> main() async {
     'failure_type': 'SocketException: $secret',
   });
   if (safe.length != 3 || safe.toString().contains(secret)) throw StateError('Sanitization failed');
+  if (DiagnosticJournal.sanitize({'phase': 'settings'})['phase'] != 'settings') throw StateError('Phase missing');
   final temporary = await Directory.systemTemp.createTemp('most-journal-check-');
   final journal = DiagnosticJournal(temporary, maxBytes: 512);
   for (var i = 0; i < 50; i++) {
